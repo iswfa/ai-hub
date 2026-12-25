@@ -116,6 +116,8 @@ func (d *DoubaoNative) importAccounts(ctx context.Context) error {
 			continue
 		}
 	}
+	// 合并历史遗留的重复账号（旧版按 sessionid 去重，退出再登录会追加假账号）。
+	d.store.DedupByStableUser()
 	return d.store.Save()
 }
 

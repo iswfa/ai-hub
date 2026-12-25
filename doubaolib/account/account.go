@@ -299,6 +299,18 @@ func (a *Account) UAValue() string {
 // SessionID 返回用于展示/排障的会话标识。
 func (a *Account) SessionID() string { return a.Cookies["sessionid"] }
 
+// StableUserKey 返回跨登录稳定的用户标识（uid_tt 等），用于"退出再登录"去重。
+// sessionid / sid_tt 每次登录都会变，不能用来判断是否同一账号；uid_tt / uid_tt_ss /
+// sec_uid 是用户级标识，同一用户重登不变。取不到稳定标识时返回 ""（调用方退回 SessionID）。
+func (a *Account) StableUserKey() string {
+	for _, k := range []string{"uid_tt", "uid_tt_ss", "sec_uid"} {
+		if v := a.Cookies[k]; v != "" {
+			return k + ":" + v
+		}
+	}
+	return ""
+}
+
 // --- 凭据生命周期 ---
 
 // sidGuardLayout 说明：`sid_guard` 的常见结构是

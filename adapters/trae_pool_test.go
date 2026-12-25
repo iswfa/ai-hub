@@ -20,6 +20,30 @@ func TestTraeImageSizeValid(t *testing.T) {
 	}
 }
 
+// 按账号 id 取凭据：trae-<下标> 精确命中；非法 id 退回活跃账号。
+func TestTraeCredByAccountID(t *testing.T) {
+	tr := NewTrae("")
+	tr.creds = []*traeCredential{
+		{AccessToken: "a", UserID: "u0"},
+		{AccessToken: "b", UserID: "u1"},
+		{AccessToken: "c", UserID: "u2"},
+	}
+	tr.pickIdx = 0
+	if c := tr.credByAccountID("trae-2"); c == nil || c.AccessToken != "c" {
+		t.Fatalf("trae-2 should select c, got %+v", c)
+	}
+	if c := tr.credByAccountID("trae-1"); c == nil || c.AccessToken != "b" {
+		t.Fatalf("trae-1 should select b, got %+v", c)
+	}
+	// 非法/越界 → 退回活跃账号（pickIdx=0 → a）
+	if c := tr.credByAccountID("trae-99"); c == nil || c.AccessToken != "a" {
+		t.Fatalf("out-of-range should fall back to active a, got %+v", c)
+	}
+	if c := tr.credByAccountID("garbage"); c == nil || c.AccessToken != "a" {
+		t.Fatalf("garbage should fall back to active a, got %+v", c)
+	}
+}
+
 func TestTraeClassifyFailure(t *testing.T) {
 	cases := []struct {
 		status int

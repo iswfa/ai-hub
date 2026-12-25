@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"walingo-ai-hub/doubaolib/ids"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -12,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"walingo-ai-hub/doubaolib/account"
+	"walingo-ai-hub/doubaolib/ids"
 )
 
 // Save 原子写回状态文件，并维护上一版与按日备份。
@@ -195,12 +196,23 @@ func (s *Store) Import(raw []byte, merge bool) (added, updated int, err error) {
 		}
 		replaced := false
 		for i, ex := range s.st.Accounts {
-			if ex.SessionID() != "" && ex.SessionID() == a.SessionID() {
-				a.ID = ex.ID
-				s.st.Accounts[i] = a
-				replaced = true
-				break
+			// 优先按稳定用户身份去重：退出再登录 sessionid 会变，但 uid_tt 不变，
+			// 据此认出"同一账号"并更新凭据，而不是追加出一个重复账号。
+			sameUser := a.StableUserKey() != "" && a.StableUserKey() == ex.StableUserKey()
+			sameSession := ex.SessionID() != "" && ex.SessionID() == a.SessionID()
+			if !sameUser && !sameSession {
+				continue
 			}
+			// 重登/刷新：保留账号 id、显示名、每日签到/任务进度与用户设置，只换凭据。
+			a.ID = ex.ID
+			a.Name = ex.Name
+			a.Enabled, a.Note = ex.Enabled, ex.Note
+			a.LastCheckinDate, a.LastCheckinAt, a.LastCheckinReward = ex.LastCheckinDate, ex.LastCheckinAt, ex.LastCheckinReward
+			a.LastTaskDate, a.LastTaskCount = ex.LastTaskDate, ex.LastTaskCount
+			a.PendingCheckinDate, a.PendingCheckinAt, a.PendingCheckinTries = ex.PendingCheckinDate, ex.PendingCheckinAt, ex.PendingCheckinTries
+			s.st.Accounts[i] = a
+			replaced = true
+			break
 		}
 		if replaced {
 			updated++
@@ -220,6 +232,48 @@ func (s *Store) Import(raw []byte, merge bool) (added, updated int, err error) {
 	}
 	s.dirty.Store(true)
 	return added, updated, nil
+}
+
+// DedupByStableUser 合并稳定用户身份相同的重复账号（退出再登录的历史遗留），
+// 保留最近使用的一个并保留较新的签到日期。返回合并掉的账号数。
+func (s *Store) DedupByStableUser() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	kept := map[string]int{}
+	out := make([]*account.Account, 0, len(s.st.Accounts))
+	removed := 0
+	for _, a := range s.st.Accounts {
+		if a == nil {
+			continue
+		}
+		k := a.StableUserKey()
+		if k == "" {
+			out = append(out, a)
+			continue
+		}
+		idx, ok := kept[k]
+		if !ok {
+			kept[k] = len(out)
+			out = append(out, a)
+			continue
+		}
+		prev := out[idx]
+		if a.LastUsed >= prev.LastUsed {
+			if prev.LastCheckinDate > a.LastCheckinDate {
+				a.LastCheckinDate = prev.LastCheckinDate
+			}
+			a.ID = prev.ID
+			out[idx] = a
+		} else if a.LastCheckinDate > prev.LastCheckinDate {
+			prev.LastCheckinDate = a.LastCheckinDate
+		}
+		removed++
+	}
+	if removed > 0 {
+		s.st.Accounts = out
+		s.dirty.Store(true)
+	}
+	return removed
 }
 
 // keyRecordLocked 按指纹查找密钥；调用方必须已持锁。

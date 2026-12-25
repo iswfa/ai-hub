@@ -26,6 +26,10 @@
 
 ## 最近更新（2026-12-26）
 
+- **豆包"退出再登录变多账号"修复**：原导入按 `sessionid` 去重，而 sessionid 每次重登都变，
+  导致同一用户被追加成多个假账号。现改为按**稳定用户身份**（`uid_tt`/`uid_tt_ss`/`sec_uid`）去重，
+  重登更新原账号（保留 id/显示名/签到进度/用户设置，只换凭据）；并在导入后合并历史遗留重复账号。
+  无稳定标识时退回 sessionid（向后兼容）。WaLingo/Nexus 等已接入方升级 hub.exe 后重读即清理。
 - **新增 Trae 桥（国内版 CN）**：纯 Go，移植自本机 DSH 插件 `dsh-connect-trae`（MIT）。
   - 凭据源：Trae 桌面端 `storage.json` 的 `iCubeAuthInfo://icube.cloudide` 解密（固定盐 AES-128-CBC）。
     **需客户在 Trae 桌面客户端登录过**（不依赖 DSH 插件账号池）。

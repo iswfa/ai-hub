@@ -839,7 +839,10 @@ func (t *Trae) chatOnce(ctx context.Context, c *traeCredential, ident traeIdenti
 
 // Quota 查用量（get_session_usage，只读）。
 func (t *Trae) Quota(ctx context.Context) (map[string]any, error) {
-	c := t.activeCred()
+	return t.quotaWithCred(ctx, t.activeCred())
+}
+
+func (t *Trae) quotaWithCred(ctx context.Context, c *traeCredential) (map[string]any, error) {
 	if c == nil {
 		return nil, fmt.Errorf("Trae 未登录")
 	}
@@ -866,7 +869,10 @@ func (t *Trae) Quota(ctx context.Context) (map[string]any, error) {
 
 // Checkin 每日签到（status→claim，pay 域，带 x-device-id）。
 func (t *Trae) Checkin(ctx context.Context) (map[string]any, error) {
-	c := t.activeCred()
+	return t.checkinWithCred(ctx, t.activeCred())
+}
+
+func (t *Trae) checkinWithCred(ctx context.Context, c *traeCredential) (map[string]any, error) {
 	if c == nil {
 		return nil, fmt.Errorf("Trae 未登录")
 	}
@@ -917,11 +923,25 @@ func (t *Trae) Checkin(ctx context.Context) (map[string]any, error) {
 }
 
 func (t *Trae) QuotaAccount(ctx context.Context, accountID string) (map[string]any, error) {
-	return t.Quota(ctx)
+	return t.quotaWithCred(ctx, t.credByAccountID(accountID))
 }
 
 func (t *Trae) CheckinAccount(ctx context.Context, accountID string) (map[string]any, error) {
-	return t.Checkin(ctx)
+	return t.checkinWithCred(ctx, t.credByAccountID(accountID))
+}
+
+// credByAccountID 按 ListAccounts 的 id（trae-<下标>）取对应凭据；解析失败退回活跃账号。
+func (t *Trae) credByAccountID(accountID string) *traeCredential {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if len(t.creds) == 0 {
+		return nil
+	}
+	var idx int
+	if _, err := fmt.Sscanf(accountID, "trae-%d", &idx); err == nil && idx >= 0 && idx < len(t.creds) {
+		return t.creds[idx]
+	}
+	return t.creds[t.pickIdx%len(t.creds)]
 }
 
 // ---- 生图（照 image-tool.ts：tool_text_to_image → get_resource_url → 下载） ----
