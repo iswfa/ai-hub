@@ -1,0 +1,54 @@
+# ---- 运行时数据（含真实登录态，绝不入库）----
+data/
+data/**/*.json
+data/**/*.bak
+backups/
+*.state.json
+*.state.json.bak
+
+# 本机凭据
+account.json
+auth-session.json
+credentials.json
+*.credentials.json
+.env
+.env.*
+!.env.example
+
+# ---- 编译产物 ----
+*.exe
+*.dll
+*.so
+*.dylib
+# 只忽略根目录的二进制 `hub`；不能写成裸 `hub` —— 那会把 cmd/hub/ 源码目录也忽略掉。
+/hub
+hub.exe
+dist/
+build/
+
+# ---- 第三方二进制（体积大、有独立许可证，走 Releases 分发）----
+bridges/**/*.exe
+
+# ---- 编辑器 / 系统 ----
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---- Go ----
+vendor/
+*.test
+*.out
+go.work
+go.work.sum
+
+# ---- 临时 / 调试 ----
+*.log
+*.tmp
+*.bak
+*.bak-*
+*_ui_*.miora
+*_ui_*.png

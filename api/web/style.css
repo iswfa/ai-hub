@@ -1,0 +1,131 @@
+/* 样式 token 与组件类，照抄 WaLingo 的 AI 面板（panel.html 的 --dc-* 设计系统）。
+   改动样式请只改这里的 token，不要在各个组件里写死颜色/字号。 */
+
+:root {
+  --dc-primary: #1677ff; --dc-primary-hover: #0958d9; --dc-primary-active: #003eb3;
+  --dc-primary-soft: #e6f4ff; --dc-primary-border: #91caff;
+  --dc-bg-app: #e2e8f0; --dc-bg-neutral: #f1f5f9; --dc-bg-canvas: #f5f7fa;
+  --dc-surface: #fff; --dc-surface-subtle: #f8fafc; --dc-surface-hover: #f1f5f9;
+  --dc-text: #0f172a; --dc-text2: #475569; --dc-text3: #94a3b8; --dc-text-inv: #fff;
+  --dc-border: #e5e7eb; --dc-border-subtle: #f1f5f9; --dc-border-strong: #cbd5e1;
+  --dc-success: #10b981; --dc-success-soft: #ecfdf5; --dc-success-text: #047857;
+  --dc-warning: #f59e0b; --dc-warning-soft: #fffbeb; --dc-warning-text: #b45309;
+  --dc-danger: #ef4444; --dc-danger-soft: #fef2f2; --dc-danger-text: #b91c1c;
+  --dc-font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  --dc-fs-2xs: 11px; --dc-fs-xs: 12px; --dc-fs-sm: 13px; --dc-fs-base: 14px; --dc-fs-md: 15px;
+  --dc-fw-reg: 400; --dc-fw-med: 500; --dc-fw-semi: 600; --dc-fw-bold: 700;
+  --dc-lh-tight: 1.25; --dc-lh-normal: 1.5;
+  --dc-r-xs: 4px; --dc-r-sm: 6px; --dc-r-md: 10px; --dc-r-lg: 12px; --dc-r-pill: 9999px;
+  --dc-shadow-xs: 0 1px 2px rgba(15, 23, 42, .04);
+  --dc-shadow-card: 0 1px 3px rgba(15, 23, 42, .04), 0 1px 2px rgba(15, 23, 42, .02);
+  --dc-shadow-pop: 0 10px 25px -5px rgba(15, 23, 42, .14), 0 4px 10px -2px rgba(15, 23, 42, .06);
+  --dc-btn-h-sm: 28px; --dc-btn-px-sm: 10px; --dc-btn-fs-sm: 12px;
+  --dc-tr-fast: 150ms cubic-bezier(.4, 0, .2, 1);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --dc-primary: #3b82f6; --dc-primary-hover: #60a5fa; --dc-primary-active: #93c5fd;
+    --dc-primary-soft: #1b2530; --dc-primary-border: #2d4a6b;
+    --dc-bg-app: #0e0f0f; --dc-bg-neutral: #121313; --dc-bg-canvas: #161717;
+    --dc-surface: #1d1f1f; --dc-surface-subtle: #191a1a; --dc-surface-hover: #262828;
+    --dc-text: #e9e9e9; --dc-text2: #cfd1d1; --dc-text3: #7c8282; --dc-text-inv: #fff;
+    --dc-border: #2b2d2d; --dc-border-subtle: #212323; --dc-border-strong: #3a3c3c;
+    --dc-success: #4ade80; --dc-success-soft: #1b3327; --dc-success-text: #6ee7b7;
+    --dc-warning: #fbbf24; --dc-warning-soft: #33290f; --dc-warning-text: #fdba74;
+    --dc-danger: #f87171; --dc-danger-soft: #3d1f1f; --dc-danger-text: #fca5a5;
+    --dc-shadow-xs: 0 1px 2px rgba(0, 0, 0, .3);
+    --dc-shadow-card: 0 1px 3px rgba(0, 0, 0, .35), 0 1px 2px rgba(0, 0, 0, .2);
+    --dc-shadow-pop: 0 10px 25px -5px rgba(0, 0, 0, .5), 0 4px 10px -2px rgba(0, 0, 0, .3);
+  }
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body {
+  background: var(--dc-bg-canvas); color: var(--dc-text);
+  font-family: var(--dc-font-sans); font-size: var(--dc-fs-base); line-height: var(--dc-lh-normal);
+  -webkit-font-smoothing: antialiased;
+}
+
+.wrap { max-width: 620px; margin: 0 auto; padding: 20px 16px 40px; }
+.head { display: flex; align-items: baseline; gap: 8px; margin-bottom: 4px; }
+.head h1 { font-size: var(--dc-fs-md); font-weight: var(--dc-fw-bold); margin: 0; }
+.head .ver { font-size: var(--dc-fs-2xs); color: var(--dc-text3); }
+.lead { font-size: var(--dc-fs-xs); color: var(--dc-text2); margin: 0 0 16px; }
+
+.sec-title {
+  font-size: var(--dc-fs-2xs); font-weight: var(--dc-fw-semi); color: var(--dc-text3);
+  text-transform: uppercase; letter-spacing: .04em; margin: 18px 0 8px;
+}
+
+/* ---- 桥卡片（照 dc-source）---- */
+.dc-source {
+  display: flex; align-items: flex-start; gap: 10px;
+  border: 1px solid var(--dc-border); background: var(--dc-surface-subtle);
+  border-radius: var(--dc-r-sm); padding: 11px 12px; margin-bottom: 8px;
+}
+.dc-source-main { display: flex; align-items: flex-start; gap: 8px; min-width: 0; flex: 1; }
+.dc-source-name { font-size: var(--dc-fs-xs); font-weight: var(--dc-fw-semi); color: var(--dc-text); }
+.dc-source-meta { font-size: var(--dc-fs-2xs); color: var(--dc-text2); margin-top: 2px; }
+.dc-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; display: inline-block; margin-top: 5px; }
+.dc-dot.online { background: var(--dc-success); box-shadow: 0 0 0 3px var(--dc-success-soft); }
+.dc-dot.offline { background: var(--dc-border-strong); }
+.dc-dot.idle { background: var(--dc-warning); box-shadow: 0 0 0 3px var(--dc-warning-soft); }
+
+.dc-actions { display: flex; gap: 6px; flex: none; align-items: center; }
+
+/* ---- 按钮（照 dc-btn）---- */
+.dc-btn {
+  height: var(--dc-btn-h-sm); padding: 0 var(--dc-btn-px-sm);
+  font-size: var(--dc-btn-fs-sm); font-family: inherit; font-weight: var(--dc-fw-med);
+  border: 1px solid var(--dc-border-strong); border-radius: var(--dc-r-sm);
+  background: var(--dc-surface); color: var(--dc-text); cursor: pointer;
+  transition: background var(--dc-tr-fast), border-color var(--dc-tr-fast);
+  white-space: nowrap;
+}
+.dc-btn:hover { background: var(--dc-surface-hover); }
+.dc-btn:disabled { opacity: .5; cursor: default; }
+.dc-btn-primary { background: var(--dc-primary); border-color: var(--dc-primary); color: var(--dc-text-inv); }
+.dc-btn-primary:hover { background: var(--dc-primary-hover); }
+.dc-btn-outline { background: transparent; }
+.dc-btn-danger { color: var(--dc-danger-text); border-color: var(--dc-danger); }
+
+/* ---- 其它 ---- */
+.dc-tag {
+  font-size: var(--dc-fs-2xs); font-weight: var(--dc-fw-med); padding: 1px 6px;
+  border-radius: var(--dc-r-pill); background: var(--dc-bg-neutral); color: var(--dc-text2);
+}
+.dc-tag.ok { background: var(--dc-success-soft); color: var(--dc-success-text); }
+.dc-label { font-size: var(--dc-fs-xs); font-weight: var(--dc-fw-semi); color: var(--dc-text); }
+.dc-sub { font-size: var(--dc-fs-2xs); color: var(--dc-text2); line-height: var(--dc-lh-tight); }
+.dc-box { border: 1px solid var(--dc-border); border-radius: var(--dc-r-sm); padding: 9px 10px; background: var(--dc-surface); }
+.dc-count {
+  font-size: var(--dc-fs-2xs); font-weight: var(--dc-fw-med); color: var(--dc-text2);
+  background: var(--dc-bg-neutral); border-radius: var(--dc-r-pill); padding: 0 6px; margin-left: 6px;
+}
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: var(--dc-fs-2xs); word-break: break-all; color: var(--dc-text2); }
+.err { color: var(--dc-danger-text); font-size: var(--dc-fs-2xs); margin-top: 6px; }
+.hidden { display: none !important; }
+
+/* ---- 扫描窗口 ---- */
+.scan {
+  border: 1px solid var(--dc-primary-border); background: var(--dc-primary-soft);
+  border-radius: var(--dc-r-md); padding: 12px; margin-bottom: 6px;
+}
+.scan-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.scan-bar { display: flex; align-items: center; gap: 10px; margin-top: 10px; }
+.scan-timer { font-size: var(--dc-fs-xs); color: var(--dc-text2); white-space: nowrap; }
+.scan-timer b { font-size: var(--dc-fs-md); color: var(--dc-primary); font-variant-numeric: tabular-nums; }
+.scan-track { flex: 1; height: 5px; background: var(--dc-surface); border-radius: var(--dc-r-pill); overflow: hidden; }
+.scan-track i { display: block; height: 100%; width: 0; background: var(--dc-primary); transition: width .9s linear; }
+.scan-list { margin-top: 10px; }
+
+/* ---- 账号密码表单 ---- */
+.cred {
+  border: 1px solid var(--dc-border); background: var(--dc-surface);
+  border-radius: var(--dc-r-sm); padding: 11px 12px; margin-bottom: 8px;
+}
+.cred-row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.cred-row .dc-input { flex: 1; min-width: 110px; }
+.cred-row .dc-btn { flex: none; }

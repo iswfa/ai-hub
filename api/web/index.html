@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI 桥</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="wrap">
+  <div class="head">
+    <h1>AI 桥</h1>
+    <span class="ver" id="ver">本地组件</span>
+  </div>
+  <p class="lead">登录你自己的 AI 账号就能用。数据都在本机，不上传。</p>
+
+  <!-- 扫描窗口：一次点开，用户挨个打开客户端，程序自己抓 -->
+  <div class="scan" id="scanBox">
+    <div class="scan-head">
+      <div>
+        <div class="dc-label">一键识别本机 AI 登录态</div>
+        <div class="dc-sub" id="scanHint">点开始后，逐个打开你的 AI 客户端（豆包 / Loomy / 搭子），程序会自动读取，不用扫码。</div>
+      </div>
+      <button class="dc-btn dc-btn-primary" id="scanBtn" data-act="scan-start">开始扫描</button>
+    </div>
+    <div class="scan-bar hidden" id="scanBar">
+      <div class="scan-timer"><b id="scanLeft">180</b> 秒</div>
+      <div class="scan-track"><i id="scanFill"></i></div>
+      <button class="dc-btn dc-btn-outline" data-act="scan-stop">停止</button>
+    </div>
+    <div id="scanList" class="scan-list hidden"></div>
+  </div>
+
+  <div class="sec-title">桥 <span class="dc-count" id="bridgeCount">0</span></div>
+  <div id="credForm" class="cred hidden"></div>
+  <div id="bridges"></div>
+
+  <div class="sec-title">可用模型 <span class="dc-count" id="modelCount">0</span></div>
+  <div id="models" class="dc-box dc-sub">还没有可用模型。先在上面登录一个桥。</div>
+
+  <div class="sec-title">自动任务</div>
+  <div id="automation" class="dc-box dc-sub">加载中…</div>
+
+  <div class="sec-title">豆包设置</div>
+  <div id="doubao-settings" class="dc-box dc-sub">加载中…</div>
+
+  <div class="err" id="err"></div>
+</div>
+<script src="app.js"></script>
+</body>
+</html>
