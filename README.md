@@ -24,6 +24,30 @@
 **它不是成品软件**：不带安装包、不带业务 UI。它是个组件——任何宿主（WaLingo、Go+WebView2 应用）
 拉起它，自己画界面，调它的 HTTP 接口即可。
 
+## 最近更新（2026-12-26）
+
+- **新增 Trae 桥（国内版 CN）**：纯 Go，移植自本机 DSH 插件 `dsh-connect-trae`（MIT）。
+  - 凭据源：Trae 桌面端 `storage.json` 的 `iCubeAuthInfo://icube.cloudide` 解密（固定盐 AES-128-CBC）。
+    **需客户在 Trae 桌面客户端登录过**（不依赖 DSH 插件账号池）。
+  - 目录走 `solo.trae.cn/api/remote/v1/models`（含倍率/促销徽标）；对话走 agent-v3
+    `api5-normal.mchost.guru/api/agent/v3/create_agent_task`（请求体 AES-256-GCM 加密 + SSE 解析）；
+    用量 `get_session_usage`、签到 `checkin_credits/status|claim`（含 9074 退避/错峰）。
+  - 协议核心（目录解析/促销时钟判定/GCM 加密/SSE/签到退避）均为纯函数 + 单测覆盖。
+  - **企业版/国际版暂缓**；账号池失败换号（账号级失败冷却换号，最多 3 个）、文生图
+    （`tool_text_to_image`→`get_resource_url`→下载，按张扣积分失败不重试）已实现，待真机验证。
+  - ⚠️ 免费档有风控：账号被风控时目录/对话会 401，hub 如实报错不重试 hammer。
+- **WorkBuddy 客户端查找修复**：`wbFindExe` 原来只查 `%LOCALAPPDATA%\Programs\WorkBuddy\versions`、
+  写死 `WorkBuddy-app.exe`、用字典序取版本（5.10 会排在 5.9 前）。现改为：多查实际安装根目录
+  （`LOCALAPPDATA`/`ProgramFiles`/`ProgramFiles(x86)` 下 `WorkBuddy`/`CodeBuddy` 的 `Programs/<名>` 与 `<名>`），
+  兼容 `WorkBuddy-app.exe`/`CodeBuddy-app.exe`/`WorkBuddy.exe`/`CodeBuddy.exe`，**按数值比版本**取最新，
+  并支持 `HUB_WORKBUDDY_EXE` 环境变量指定自定义 exe 路径。找不到时报错列出已查目录。
+- **全桥路径可移植性审查**：逐桥核对安装位置/文件名假设，修掉两处硬编码——
+  - **Loomy**：原写死 `C:\Users\Public\Loomy`（Windows 在非 C 盘会失效），改用 `%PUBLIC%` 动态解析 + `HUB_LOOMY_DIR` 覆盖。
+  - **搭子**：集中为 `dumateAppDir()`（`%APPDATA%\qianfan-desktop-app`）+ `HUB_DUMATE_DIR` 覆盖。
+  - **Trae**：storage 候选补 `HUB_TRAE_STORAGE` 覆盖 + `%LOCALAPPDATA%` 兜底（仅桌面 storage.json 源）。
+  - 豆包（原生）本就是 `%LOCALAPPDATA%`/`%APPDATA%` 动态多路径 + env 覆盖，无需 exe，已可移植。
+  - 各桥路径解析均补单测（模拟非 Administrator 用户 / 非 C 盘 / 自定义目录）。
+
 ## 最近更新（2026-12-23）
 
 - **WorkBuddy 就绪判定修复（WaLingo 看不到 WorkBuddy 模型的根因）**：原来只用 `/v2/chat/busy`

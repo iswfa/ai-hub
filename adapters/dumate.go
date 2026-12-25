@@ -113,10 +113,18 @@ type dumateAuthFile struct {
 	} `json:"accountProfiles"`
 }
 
+// dumateAppDir 搭子客户端数据目录。优先 HUB_DUMATE_DIR 覆盖；否则 %APPDATA%\qianfan-desktop-app。
+func dumateAppDir() string {
+	if v := strings.TrimSpace(os.Getenv("HUB_DUMATE_DIR")); v != "" {
+		return v
+	}
+	return filepath.Join(os.Getenv("APPDATA"), "qianfan-desktop-app")
+}
+
 // dumateCookieFromClient 解出本机客户端的 Cookie 串。
 // 返回 (cookie, 显示名, 错误)。任何一步不符合预期就**如实报错，不猜**。
 func dumateCookieFromClient() (string, string, error) {
-	dir := filepath.Join(os.Getenv("APPDATA"), "qianfan-desktop-app")
+	dir := dumateAppDir()
 	authRaw, err := os.ReadFile(filepath.Join(dir, "auth.json"))
 	if err != nil {
 		return "", "", fmt.Errorf("读不到搭子登录态文件，确认本机装过 DuMate 并登录过")
@@ -202,7 +210,7 @@ func decryptDumateCookie(encB64 string, key []byte) (string, error) {
 // 每个 profile 有自己的 encryptedCookies（与顶层 cookies 同密钥同格式）——
 // 这就是号池来源；不冲突、不用用户手动添加 cookie。
 func dumateCookiesFromClient() ([]dumatePoolEntry, error) {
-	dir := filepath.Join(os.Getenv("APPDATA"), "qianfan-desktop-app")
+	dir := dumateAppDir()
 	authRaw, err := os.ReadFile(filepath.Join(dir, "auth.json"))
 	if err != nil {
 		return nil, fmt.Errorf("读不到搭子登录态文件")
@@ -396,7 +404,7 @@ func (d *Dumate) Models(ctx context.Context) ([]Model, error) {
 // ---- 网关请求头（对齐 DSH dumate-pro：部分模型缺设备头会 400 required headers invalid） ----
 
 func dumateDeviceID() string {
-	dir := filepath.Join(os.Getenv("APPDATA"), "qianfan-desktop-app")
+	dir := dumateAppDir()
 	raw, err := os.ReadFile(filepath.Join(dir, "qianfan_desk_xdg", "data", "sts", "device_id.json"))
 	if err != nil {
 		return ""
@@ -1430,7 +1438,7 @@ var dumateVersionRe = regexp.MustCompile(`^\d+(?:\.\d+){1,3}$`)
 // 2026-12-22 实测：签到活动接口不带版本头或旧版本（1.0.92）会返回
 // code 410105「您当前版本无法参加此活动，请更新成最新版本」；当前客户端 1.0.102 可正常签到。
 func dumateClientVersion() string {
-	dir := filepath.Join(os.Getenv("APPDATA"), "qianfan-desktop-app")
+	dir := dumateAppDir()
 	raw, err := os.ReadFile(filepath.Join(dir, "app.json"))
 	if err != nil {
 		return dumateVersionFallback

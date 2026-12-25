@@ -29,8 +29,6 @@ const (
 	loomyClientVer = "1.0.0"
 	loomyClientUA  = "Loomy|Desktop|Electron|macOS"
 
-	loomyClientRoot = `C:\Users\Public\Loomy`
-
 	loomyDefaultModel = "deepseek-v4-flash-0731"
 )
 

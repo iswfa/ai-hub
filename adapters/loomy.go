@@ -587,12 +587,25 @@ type loomySessionFile struct {
 	UpdatedAt int64  `json:"updatedAt"`
 }
 
-// findLoomySessions 扫 C:\Users\Public\Loomy\*\userData\auth-session.json，多账号按 updatedAt 取最新。
+// loomyClientRootDir 解析 Loomy 公共数据目录。优先 HUB_LOOMY_DIR 覆盖；否则用 %PUBLIC%
+// （Windows 公共目录，可能在非 C 盘）拼 Loomy；最后退回 C:\Users\Public\Loomy。
+func loomyClientRootDir() string {
+	if v := strings.TrimSpace(os.Getenv("HUB_LOOMY_DIR")); v != "" {
+		return v
+	}
+	if pub := os.Getenv("PUBLIC"); pub != "" {
+		return filepath.Join(pub, "Loomy")
+	}
+	return `C:\Users\Public\Loomy`
+}
+
+// findLoomySessions 扫 <公共目录>\Loomy\*\userData\auth-session.json，多账号按 updatedAt 取最新。
 func findLoomySessions() []struct {
 	Path string
 	Data loomySessionFile
 } {
-	entries, err := os.ReadDir(loomyClientRoot)
+	root := loomyClientRootDir()
+	entries, err := os.ReadDir(root)
 	if err != nil {
 		return nil
 	}
@@ -604,7 +617,7 @@ func findLoomySessions() []struct {
 		if !e.IsDir() {
 			continue
 		}
-		p := filepath.Join(loomyClientRoot, e.Name(), "userData", "auth-session.json")
+		p := filepath.Join(root, e.Name(), "userData", "auth-session.json")
 		b, err := os.ReadFile(p)
 		if err != nil {
 			continue

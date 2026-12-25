@@ -35,6 +35,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -166,30 +167,88 @@ func wbAuthFileCandidates(region string) []string {
 	return out
 }
 
-// wbFindExe 找 WorkBuddy 的 Electron 主程序：versions/<最新版本>/WorkBuddy-app.exe。
-func wbFindExe() string {
-	base := filepath.Join(os.Getenv("LOCALAPPDATA"), "Programs", "WorkBuddy", "versions")
-	entries, err := os.ReadDir(base)
-	if err != nil {
-		return ""
-	}
-	var vers []string
-	for _, e := range entries {
-		if !e.IsDir() {
+// wbExeNames WorkBuddy（旧名 CodeBuddy）Electron 主程序可能的文件名。
+var wbExeNames = []string{"WorkBuddy-app.exe", "CodeBuddy-app.exe", "WorkBuddy.exe", "CodeBuddy.exe"}
+
+// wbInstallRoots 候选安装根目录：多查实际安装位置，不局限于单一标准路径。
+func wbInstallRoots() []string {
+	var roots []string
+	for _, base := range []string{os.Getenv("LOCALAPPDATA"), os.Getenv("ProgramFiles"), os.Getenv("ProgramFiles(x86)")} {
+		if base == "" {
 			continue
 		}
-		p := filepath.Join(base, e.Name(), "WorkBuddy-app.exe")
-		if st, err := os.Stat(p); err == nil && !st.IsDir() {
-			vers = append(vers, e.Name())
+		for _, prod := range []string{"WorkBuddy", "CodeBuddy"} {
+			roots = append(roots, filepath.Join(base, "Programs", prod))
+			roots = append(roots, filepath.Join(base, prod))
 		}
 	}
-	if len(vers) == 0 {
-		return ""
+	return roots
+}
+
+// wbVersionLess 按数值比较版本号（5.9 < 5.10；字典序会把 5.10 排到 5.9 前）。
+func wbVersionLess(a, b string) bool {
+	as, bs := strings.Split(a, "."), strings.Split(b, ".")
+	for i := 0; i < len(as) || i < len(bs); i++ {
+		var av, bv int
+		if i < len(as) {
+			av, _ = strconv.Atoi(as[i])
+		}
+		if i < len(bs) {
+			bv, _ = strconv.Atoi(bs[i])
+		}
+		if av != bv {
+			return av < bv
+		}
 	}
-	sort.Strings(vers) // 版本号字典序足够（5.10 < 5.13）
-	p := filepath.Join(base, vers[len(vers)-1], "WorkBuddy-app.exe")
-	if st, err := os.Stat(p); err == nil && !st.IsDir() {
-		return p
+	return false
+}
+
+// wbFindExe 找 WorkBuddy 的 Electron 主程序。优先 HUB_WORKBUDDY_EXE 覆盖；
+// 否则在多个安装根目录的 versions/<版本>/ 下按数值取最新版本，再退回根目录直放的 exe。
+func wbFindExe() string {
+	if v := strings.TrimSpace(os.Getenv("HUB_WORKBUDDY_EXE")); v != "" {
+		if st, err := os.Stat(v); err == nil && !st.IsDir() {
+			return v
+		}
+	}
+	type cand struct{ ver, path string }
+	var cands []cand
+	var direct []string
+	for _, root := range wbInstallRoots() {
+		vbase := filepath.Join(root, "versions")
+		if entries, err := os.ReadDir(vbase); err == nil {
+			for _, e := range entries {
+				if !e.IsDir() {
+					continue
+				}
+				for _, name := range wbExeNames {
+					p := filepath.Join(vbase, e.Name(), name)
+					if st, err := os.Stat(p); err == nil && !st.IsDir() {
+						cands = append(cands, cand{e.Name(), p})
+						break
+					}
+				}
+			}
+		}
+		for _, name := range wbExeNames {
+			p := filepath.Join(root, name)
+			if st, err := os.Stat(p); err == nil && !st.IsDir() {
+				direct = append(direct, p)
+				break
+			}
+		}
+	}
+	if len(cands) > 0 {
+		best := cands[0]
+		for _, c := range cands[1:] {
+			if wbVersionLess(best.ver, c.ver) {
+				best = c
+			}
+		}
+		return best.path
+	}
+	if len(direct) > 0 {
+		return direct[0]
 	}
 	return ""
 }
@@ -198,7 +257,7 @@ func wbFindExe() string {
 func wbAtRestSecret() (string, error) {
 	exe := wbFindExe()
 	if exe == "" {
-		return "", fmt.Errorf("没找到 WorkBuddy 客户端（versions/*/WorkBuddy-app.exe）")
+		return "", fmt.Errorf("没找到 WorkBuddy 客户端可执行文件（已在 %s 等目录查 versions/*/WorkBuddy-app.exe 等）；请安装并登录 WorkBuddy 客户端，或用环境变量 HUB_WORKBUDDY_EXE 指定 exe 路径", strings.Join(wbInstallRoots(), "、"))
 	}
 	cmd := exec.Command(exe, "-e",
 		"process.stdout.write(process._linkedBinding('electron_browser_workbuddy_storage').loggerGet())")

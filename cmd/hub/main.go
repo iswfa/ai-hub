@@ -79,6 +79,11 @@ func main() {
 	// WorkBuddy：向客户端索取 atRestSecretKey 解开加密信封读登录态（纯 Go）。
 	reg.Register(adapters.NewWorkBuddy(*dataDir))
 
+	// Trae：纯 Go，读本机 Trae 登录态（DSH 插件账号池 .dsh/.trae-auth.cn.json 主源 +
+	// 桌面 storage.json 的 iCubeAuthInfo 解密备源）。目录/对话(agent-v3 GCM)/用量/签到。
+	// 当前仅国内版（CN）；企业版/国际版/生图暂缓。
+	reg.Register(adapters.NewTrae(*dataDir))
+
 	scan := core.NewScan(reg)
 
 	exit := make(chan struct{})
