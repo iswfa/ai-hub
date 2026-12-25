@@ -550,6 +550,7 @@ WaLingo 侧原有的 `watl-crm/bridge-manager.js` 是**单桥**（spawn `bridge/
 
 | 渠道 | 地址 |
 |---|---|
+| **官网作品页**（含四桥架构图与说明） | https://www.dabangui.com/app/ai-hub/ |
 | **GitHub 源码** | https://github.com/iswfa/ai-hub |
 | **作者官网** | https://dabangui.com |
 
