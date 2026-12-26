@@ -14,31 +14,31 @@ import (
 // ---- 目录解析 ----
 
 func TestTraeParseCatalog(t *testing.T) {
-	// display_contact_config 是字符串里套 JSON：consumption_rate + activity_discount
-	cc := map[string]any{
+	// features 是 JSON 字符串：consumption_rate + activity_discount
+	feat := map[string]any{
 		"consumption_rate": map[string]any{"enable": true, "data": map[string]any{"rate": 0.08}},
 		"activity_discount": map[string]any{
 			"enable": true, "subKey": "limited_time",
 			"data": map[string]any{"current": map[string]any{"discount_type": "limited", "before_consumption_rate": 0.8, "consumption_rate": 0.08, "discount": 10}},
 		},
 	}
-	ccJSON, _ := json.Marshal(cc)
+	featJSON, _ := json.Marshal(feat)
 	list := []any{
 		map[string]any{
-			"config_name":            "DeepSeek-V4-Flash-Official",
-			"display_config":         map[string]any{"display_name": "DeepSeek V4 Flash"},
-			"context_window_tokens":  map[string]any{"dev": 200000},
-			"model_detail_list":      []any{map[string]any{"prompt_max_tokens": 180000, "max_tokens": 8192}},
-			"display_contact_config": string(ccJSON),
-			"usage":                  "chat",
-			"config_source":          1,
+			"name":                    "deepseek-v4.1-flash",
+			"display_name":            "DeepSeek V4.1 Flash",
+			"context_window_tokens":   map[string]any{"dev": 116000, "max": 1000000},
+			"features":                string(featJSON),
+			"multimodal":              true,
+			"config_source":           1,
+			"reasoning_effort_config": map[string]any{"support_thinking": true, "options": []any{"light", "high"}, "default_level": "high"},
 		},
 		map[string]any{ // 同 id 重复，first-wins，但补名
-			"config_name":    "DeepSeek-V4-Flash-Official",
-			"display_config": map[string]any{"display_name": " ignored"},
+			"name":         "deepseek-v4.1-flash",
+			"display_name": " ignored",
 		},
 		map[string]any{ // 无 display_name → 用 id
-			"config_name": "glm-5.2",
+			"name": "glm-5.2",
 		},
 	}
 	models := TraeParseCatalog(list, "chat_v3")
@@ -46,11 +46,17 @@ func TestTraeParseCatalog(t *testing.T) {
 		t.Fatalf("want 2 models, got %d", len(models))
 	}
 	m := models[0]
-	if m.ID != "DeepSeek-V4-Flash-Official" || m.Name != "DeepSeek V4 Flash" {
+	if m.ID != "deepseek-v4.1-flash" || m.Name != "DeepSeek V4.1 Flash" {
 		t.Fatalf("id/name wrong: %+v", m)
 	}
-	if m.ContextWindow != 180000 || m.MaxTokens != 8192 {
-		t.Fatalf("context/max wrong: %d/%d", m.ContextWindow, m.MaxTokens)
+	if m.ContextWindow != 116000 || m.MaxContextWindow != 1000000 {
+		t.Fatalf("context wrong: dev=%d max=%d", m.ContextWindow, m.MaxContextWindow)
+	}
+	if !m.Multimodal {
+		t.Fatalf("multimodal should be true")
+	}
+	if m.Reasoning == nil || m.Reasoning.DefaultEffort != "high" || len(m.Reasoning.SupportedEfforts) != 2 {
+		t.Fatalf("reasoning wrong: %+v", m.Reasoning)
 	}
 	if m.CreditMultiplier == nil || *m.CreditMultiplier != 0.08 {
 		t.Fatalf("multiplier wrong: %v", m.CreditMultiplier)
@@ -60,6 +66,31 @@ func TestTraeParseCatalog(t *testing.T) {
 	}
 	if models[1].Name != "glm-5.2" {
 		t.Fatalf("fallback name wrong: %s", models[1].Name)
+	}
+}
+
+func TestTraeContextBudgetOptions(t *testing.T) {
+	cases := []struct {
+		dev, max int
+		want     []int
+	}{
+		{116000, 1000000, []int{116000, 500000, 1000000}},
+		{256000, 0, []int{256000}},
+		{200000, 1000000, []int{200000, 500000, 1000000}},
+		{500000, 1000000, []int{500000, 1000000}},
+		{1000000, 1000000, []int{1000000}},
+		{0, 1000000, []int{500000, 1000000}},
+	}
+	for _, c := range cases {
+		got := traeContextBudgetOptions(c.dev, c.max)
+		if len(got) != len(c.want) {
+			t.Fatalf("options(%d,%d)=%v want %v", c.dev, c.max, got, c.want)
+		}
+		for i := range got {
+			if got[i] != c.want[i] {
+				t.Fatalf("options(%d,%d)=%v want %v", c.dev, c.max, got, c.want)
+			}
+		}
 	}
 }
 

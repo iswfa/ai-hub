@@ -377,6 +377,11 @@ type Trae struct {
 
 	poolMu sync.Mutex
 	pool   map[int]traePoolEntry // 按账号下标的失败冷却（账号池换号用）
+
+	settingsMu       sync.Mutex
+	settings         traeBridgeSettings
+	settingsLoaded   bool
+	imageModelIDsSet bool
 }
 
 // traePoolEntry 单个账号的失败冷却状态。
@@ -407,11 +412,26 @@ func (t *Trae) Stop() error { return nil }
 func (t *Trae) State() State {
 	t.mu.RLock()
 	ok, lastErr, n := t.ok, t.lastErr, len(t.creds)
+	activeName := ""
+	if n > 0 {
+		c := t.creds[t.pickIdx%n]
+		activeName = c.AccountName
+		if activeName == "" {
+			activeName = c.UserID
+		}
+	}
 	t.mu.RUnlock()
 	st := State{Running: ok, LoggedIn: ok}
 	if ok {
 		st.Accounts = n
-		st.Message = "已就绪"
+		if activeName != "" {
+			st.Message = activeName
+		} else {
+			st.Message = "已就绪"
+		}
+		if n > 1 {
+			st.Message += fmt.Sprintf(" +%d 账号（自动轮换）", n-1)
+		}
 	} else if lastErr != "" {
 		st.Message = lastErr
 	} else {
@@ -617,16 +637,28 @@ func (t *Trae) Models(ctx context.Context) ([]Model, error) {
 			continue
 		}
 		var doc struct {
-			ConfigInfoList []any `json:"config_info_list"`
+			Code int `json:"code"`
+			Data struct {
+				List []struct {
+					Function string `json:"function"`
+					Models   []any  `json:"models"`
+				} `json:"list"`
+			} `json:"data"`
 		}
 		if json.Unmarshal(body, &doc) != nil {
 			continue
 		}
-		for _, m := range TraeParseCatalog(doc.ConfigInfoList, fn) {
-			if _, ok := merged[m.ID]; !ok {
-				order = append(order, m.ID)
+		if doc.Code != 0 {
+			lastErr = fmt.Errorf("Trae 目录业务码 %d", doc.Code)
+			continue
+		}
+		for _, entry := range doc.Data.List {
+			for _, m := range TraeParseCatalog(entry.Models, fn) {
+				if _, ok := merged[m.ID]; !ok {
+					order = append(order, m.ID)
+				}
+				merged[m.ID] = m
 			}
-			merged[m.ID] = m
 		}
 	}
 	if len(merged) == 0 {
@@ -637,17 +669,39 @@ func (t *Trae) Models(ctx context.Context) ([]Model, error) {
 	}
 	now := time.Now()
 	out := make([]Model, 0, len(order))
+	enabledSet := t.enabledModelIDSet()
 	for _, id := range order {
 		m := merged[id]
+		if enabledSet != nil && !enabledSet[id] && !enabledSet["trae/"+id] {
+			continue
+		}
 		label := m.Name
 		if b := TraeSelectPromoBadge(m.ActivityDiscount, now, "Asia/Shanghai"); b != nil {
 			label = fmt.Sprintf("%s · %s%.0f折", label, traePromoKindLabel(b.Kind), b.DiscountPercent/10)
 		}
 		mod := []string{"text"}
+		if t.imageAllowed(m.ID, m.Multimodal) {
+			mod = []string{"text", "image"}
+		}
+		var reasoning *ModelReasoning
+		if m.Reasoning != nil {
+			reasoning = &ModelReasoning{SupportedEfforts: m.Reasoning.SupportedEfforts, DefaultEffort: m.Reasoning.DefaultEffort}
+		}
+		budgetOptions := traeContextBudgetOptions(m.ContextWindow, m.MaxContextWindow)
+		budget := t.contextBudgetFor(m.ID)
+		effectiveBudget := 0
+		for _, o := range budgetOptions {
+			if o == budget {
+				effectiveBudget = budget
+				break
+			}
+		}
 		out = append(out, Model{
 			ID: "trae/" + m.ID, Raw: m.ID, Bridge: "trae", Label: label,
-			ContextWindow: m.ContextWindow, CreditMultiplier: m.CreditMultiplier,
-			InputModalities: mod,
+			ContextWindow: m.ContextWindow, MaxContextWindow: m.MaxContextWindow,
+			ContextBudget: effectiveBudget, ContextBudgetOptions: budgetOptions,
+			CreditMultiplier: m.CreditMultiplier,
+			InputModalities:  mod, Reasoning: reasoning,
 		})
 	}
 	return out, nil
@@ -846,7 +900,8 @@ func (t *Trae) quotaWithCred(ctx context.Context, c *traeCredential) (map[string
 	if c == nil {
 		return nil, fmt.Errorf("Trae 未登录")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, traeCN.pay+"/api/v1/commercial/get_session_usage", strings.NewReader("{}"))
+	// 额度总览（照 DSH trae 插件 usage.ts）：POST /trae/api/v2/pay/web_user_ent_usage
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, traeCN.pay+"/trae/api/v2/pay/web_user_ent_usage", strings.NewReader(`{"require_usage":true}`))
 	if err != nil {
 		return nil, err
 	}
@@ -864,7 +919,60 @@ func (t *Trae) quotaWithCred(ctx context.Context, c *traeCredential) (map[string
 	if json.Unmarshal(raw, &doc) != nil {
 		return nil, fmt.Errorf("Trae 用量响应非 JSON")
 	}
-	return doc, nil
+	// 映射成宿主可展示的额度字段（total/used/left/expiring）；原始响应放 raw。
+	out := map[string]any{"raw": doc}
+	usage := traeRecord(doc["usage_summary"])
+	var total, used, left float64
+	hasTotal, hasUsed, hasLeft := false, false, false
+	if usage != nil {
+		if f, ok := traeFinite(usage["total_amount"]); ok {
+			total, hasTotal = f, true
+		}
+		if f, ok := traeFinite(usage["consumed_amount"]); ok {
+			used, hasUsed = f, true
+		}
+	}
+	if !hasTotal {
+		if f, ok := traeFinite(doc["total_quota"]); ok {
+			total, hasTotal = f, true
+		}
+	}
+	if f, ok := traeFinite(doc["total_balance"]); ok {
+		left, hasLeft = f, true
+	}
+	if !hasLeft && hasTotal && hasUsed {
+		left, hasLeft = total-used, true
+	}
+	if hasTotal {
+		out["total"] = total
+	}
+	if hasUsed {
+		out["used"] = used
+	}
+	if hasLeft {
+		out["left"] = left
+	}
+	if arr, ok := doc["credit_category_summaries"].([]any); ok {
+		for _, it := range arr {
+			cm := traeRecord(it)
+			if cm == nil {
+				continue
+			}
+			amt, okA := traeFinite(cm["earliest_expiring_credits"])
+			ms, okM := traeFinite(cm["earliest_expire_time_ms"])
+			if okA && amt > 0 && okM && ms > 0 {
+				exp := map[string]any{"amount": amt}
+				loc, _ := time.LoadLocation("Asia/Shanghai")
+				if loc == nil {
+					loc = time.UTC
+				}
+				exp["expiresAt"] = time.UnixMilli(int64(ms)).In(loc).Format(time.RFC3339)
+				out["expiring"] = exp
+				break
+			}
+		}
+	}
+	return out, nil
 }
 
 // Checkin 每日签到（status→claim，pay 域，带 x-device-id）。

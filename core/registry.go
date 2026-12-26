@@ -326,6 +326,12 @@ func (r *Registry) Models(ctx context.Context) []map[string]any {
 			if m.ContextBudget > 0 {
 				entry["contextBudget"] = m.ContextBudget
 			}
+			if m.MaxContextWindow > 0 {
+				entry["maxContextWindow"] = m.MaxContextWindow
+			}
+			if len(m.ContextBudgetOptions) > 0 {
+				entry["contextBudgetOptions"] = m.ContextBudgetOptions
+			}
 			if len(m.InputModalities) > 0 {
 				entry["inputModalities"] = m.InputModalities
 			}

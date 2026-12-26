@@ -40,6 +40,14 @@
   - **企业版/国际版暂缓**；账号池失败换号（账号级失败冷却换号，最多 3 个）、文生图
     （`tool_text_to_image`→`get_resource_url`→下载，按张扣积分失败不重试）已实现，待真机验证。
   - ⚠️ 免费档有风控：账号被风控时目录/对话会 401，hub 如实报错不重试 hammer。
+  - 目录解析适配真实响应 `data.list[].models[]`（`name`/`display_name`/`features`/`context_window_tokens`/
+    `reasoning_effort_config`/`multimodal`），实测 39 个模型，带倍率、促销徽标、识图/推理档位。
+  - 补齐宿主接入字段：`/api/bridges/trae/accounts` 返回账号名；桥 `message` 显示账号名（不再只写"已就绪"）；
+    `SettingsProvider` 提供 `enabledModelIds`/`imageModelIds`（WaLingo 模型配置可勾选保存）；
+    额度改读 `/trae/api/v2/pay/web_user_ent_usage` 并映射成 `total/used/left/expiring`。
+  - **上下文大小可调**：解析模型 `context_window_tokens.max`，按 DSH trae 规则给出 `contextBudgetOptions`
+    （dev / 500K / Max，只有一档时固定）；设置支持 `contextBudgets`，`/v1/models` 输出
+    `maxContextWindow`/`contextBudgetOptions`/`contextBudget`。WaLingo 侧模型配置已加 Trae 档位选择器。
 - **WorkBuddy 客户端查找修复**：`wbFindExe` 原来只查 `%LOCALAPPDATA%\Programs\WorkBuddy\versions`、
   写死 `WorkBuddy-app.exe`、用字典序取版本（5.10 会排在 5.9 前）。现改为：多查实际安装根目录
   （`LOCALAPPDATA`/`ProgramFiles`/`ProgramFiles(x86)` 下 `WorkBuddy`/`CodeBuddy` 的 `Programs/<名>` 与 `<名>`），

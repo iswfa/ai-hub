@@ -50,6 +50,10 @@ type Model struct {
 	ContextWindow int `json:"-"`
 	// ContextBudget 是用户自选的上下文预算（tokens）；0=未设置（跟随原生）。
 	ContextBudget int `json:"-"`
+	// MaxContextWindow 是上游声明的最大上下文窗口（Trae 等）；0=未知。
+	MaxContextWindow int `json:"-"`
+	// ContextBudgetOptions 是可选的上下文预算档位（Trae：dev/500K/Max）；空=不可调。
+	ContextBudgetOptions []int `json:"-"`
 	// ReasoningLevels 是上游菜单/模型声明的推理档位名（例：低/中/高）。
 	ReasoningLevels []string `json:"reasoningLevels,omitempty"`
 	// Reasoning 是模型声明的推理能力详情（WorkBuddy 等）；nil=未声明。

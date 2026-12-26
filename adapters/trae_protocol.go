@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 	"time"
 	_ "time/tzdata" // 内嵌时区库，保证促销闲时窗判定跨平台可用
@@ -63,40 +64,45 @@ func traeStr(v any) string {
 	return ""
 }
 
-// ---- 模型目录解析（照 collectModels） ----
+// ---- 模型目录解析（remote /models 真实响应：data.list[].models[]） ----
 
 type TraeCatalogModel struct {
 	ID               string
 	Name             string
 	ContextWindow    int
+	MaxContextWindow int
 	MaxTokens        int
 	CreditMultiplier *float64
 	ActivityDiscount *TraeActivityDiscount
+	Multimodal       bool
+	Reasoning        *TraeReasoning
 	Usage            string
 	ConfigSource     int
 	Function         string
 }
 
-// traeWireContactConfig 解 display_contact_config（字符串里套一层 JSON）。
-func traeWireContactConfig(config map[string]any) map[string]any {
-	raw := traeStr(config["display_contact_config"])
+// TraeReasoning 模型推理档位（reasoning_effort_config）。
+type TraeReasoning struct {
+	SupportedEfforts []string
+	DefaultEffort    string
+}
+
+// traeFeatures 解模型 features 字段（JSON 字符串，含 consumption_rate/activity_discount 等）。
+func traeFeatures(m map[string]any) map[string]any {
+	raw := traeStr(m["features"])
 	if raw == "" {
 		return nil
 	}
-	var m map[string]any
-	if json.Unmarshal([]byte(raw), &m) != nil {
+	var f map[string]any
+	if json.Unmarshal([]byte(raw), &f) != nil {
 		return nil
 	}
-	return m
+	return f
 }
 
-// traeWireCreditMultiplier 从 display_contact_config.consumption_rate.data.rate 取倍率。
-func traeWireCreditMultiplier(config map[string]any) *float64 {
-	cc := traeWireContactConfig(config)
-	if cc == nil {
-		return nil
-	}
-	cr := traeRecord(cc["consumption_rate"])
+// traeFeaturesCreditMultiplier 从 features.consumption_rate.data.rate 取倍率。
+func traeFeaturesCreditMultiplier(features map[string]any) *float64 {
+	cr := traeRecord(features["consumption_rate"])
 	if cr == nil || cr["enable"] != true {
 		return nil
 	}
@@ -110,67 +116,71 @@ func traeWireCreditMultiplier(config map[string]any) *float64 {
 	return nil
 }
 
-// TraeParseCatalog 把 config_info_list 解析成模型表（first-wins 去重，照 collectModels）。
-func TraeParseCatalog(configInfoList []any, function string) []TraeCatalogModel {
+// TraeParseCatalog 把 remote /models 的 models 数组解析成模型表（first-wins 去重）。
+// 真实字段：name(id)/display_name/context_window_tokens/features/multimodal/reasoning_effort_config。
+func TraeParseCatalog(rawModels []any, function string) []TraeCatalogModel {
 	byID := map[string]*TraeCatalogModel{}
 	var order []string
-	for _, raw := range configInfoList {
-		config := traeRecord(raw)
-		if config == nil {
+	for _, raw := range rawModels {
+		m := traeRecord(raw)
+		if m == nil {
 			continue
 		}
-		id := traeStr(config["config_name"])
+		id := traeStr(m["name"])
 		if id == "" {
 			continue
 		}
-		display := traeRecord(config["display_config"])
-		rawName := ""
-		if display != nil {
-			rawName = traeStr(display["display_name"])
-		}
-		var detail map[string]any
-		if details, ok := config["model_detail_list"].([]any); ok && len(details) > 0 {
-			detail = traeRecord(details[0])
-		}
-		contextTokens := traeRecord(config["context_window_tokens"])
-		contextWindow := 0
-		if detail != nil {
-			if f, ok := traeFinitePositive(detail["prompt_max_tokens"]); ok {
-				contextWindow = int(f)
-			}
-		}
-		if contextWindow == 0 && contextTokens != nil {
-			if f, ok := traeFinitePositive(contextTokens["dev"]); ok {
-				contextWindow = int(f)
-			}
-		}
-		maxTokens := 0
-		if detail != nil {
-			if f, ok := traeFinitePositive(detail["max_tokens"]); ok {
-				maxTokens = int(f)
-			}
-		}
+		displayName := traeStr(m["display_name"])
 		if existing, ok := byID[id]; ok {
-			if existing.Name == id && rawName != "" && rawName != "-" {
-				existing.Name = rawName
+			if existing.Name == id && displayName != "" && displayName != "-" {
+				existing.Name = displayName
 			}
 			continue
 		}
 		name := id
-		if rawName != "" && rawName != "-" {
-			name = rawName
+		if displayName != "" && displayName != "-" {
+			name = displayName
 		}
-		m := &TraeCatalogModel{
-			ID: id, Name: name, ContextWindow: contextWindow, MaxTokens: maxTokens,
-			CreditMultiplier: traeWireCreditMultiplier(config),
-			ActivityDiscount: TraeParseActivityDiscount(traeWireContactConfig(config)["activity_discount"]),
-			Usage:            traeStr(config["usage"]),
+		contextWindow := 0
+		maxContextWindow := 0
+		if cwt := traeRecord(m["context_window_tokens"]); cwt != nil {
+			if f, ok := traeFinitePositive(cwt["dev"]); ok {
+				contextWindow = int(f)
+			} else if f, ok := traeFinitePositive(cwt["max"]); ok {
+				contextWindow = int(f)
+			}
+			if f, ok := traeFinitePositive(cwt["max"]); ok {
+				maxContextWindow = int(f)
+			}
+		}
+		features := traeFeatures(m)
+		multimodal, _ := m["multimodal"].(bool)
+		var reasoning *TraeReasoning
+		if rec := traeRecord(m["reasoning_effort_config"]); rec != nil {
+			if st, _ := rec["support_thinking"].(bool); st {
+				r := &TraeReasoning{DefaultEffort: traeStr(rec["default_level"])}
+				if opts, ok := rec["options"].([]any); ok {
+					for _, o := range opts {
+						if s, ok := o.(string); ok {
+							r.SupportedEfforts = append(r.SupportedEfforts, s)
+						}
+					}
+				}
+				reasoning = r
+			}
+		}
+		cm := &TraeCatalogModel{
+			ID: id, Name: name, ContextWindow: contextWindow, MaxContextWindow: maxContextWindow,
+			CreditMultiplier: traeFeaturesCreditMultiplier(features),
+			ActivityDiscount: TraeParseActivityDiscount(features["activity_discount"]),
+			Multimodal:       multimodal,
+			Reasoning:        reasoning,
 			Function:         function,
 		}
-		if cs, ok := traeFinite(config["config_source"]); ok {
-			m.ConfigSource = int(cs)
+		if cs, ok := traeFinite(m["config_source"]); ok {
+			cm.ConfigSource = int(cs)
 		}
-		byID[id] = m
+		byID[id] = cm
 		order = append(order, id)
 	}
 	out := make([]TraeCatalogModel, 0, len(order))
@@ -178,6 +188,30 @@ func TraeParseCatalog(configInfoList []any, function string) []TraeCatalogModel 
 		out = append(out, *byID[id])
 	}
 	return out
+}
+
+// traeContextBudgetOptions 可选的上下文预算档位（照 DSH trae contextBudgetOptions）：
+// dev、500K（仅当 Max ≥ 500K 且比 dev 大）、Max；去重排序。只有一个选项=不可调。
+func traeContextBudgetOptions(dev, max int) []int {
+	var opts []int
+	push := func(v int) {
+		if v < 1 {
+			return
+		}
+		for _, x := range opts {
+			if x == v {
+				return
+			}
+		}
+		opts = append(opts, v)
+	}
+	push(dev)
+	if max >= 500000 && (dev == 0 || 500000 > dev) {
+		push(500000)
+	}
+	push(max)
+	sort.Ints(opts)
+	return opts
 }
 
 // ---- 促销 activity_discount（照 parseTraeActivityDiscount / selectTraePromoBadge） ----
