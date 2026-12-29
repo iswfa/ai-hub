@@ -186,7 +186,9 @@ func updateRouting(w http.ResponseWriter, r *http.Request, reg *core.Registry, s
 		}
 		if _, ok := raw[key]; !ok {
 			if key == "enabledBridges" {
-				if v, hasAlias := raw["bridges"]; hasAlias {
+				if v, hasAlias := raw["enabledSources"]; hasAlias {
+					raw[key] = v
+				} else if v, hasAlias := raw["bridges"]; hasAlias {
 					raw[key] = v
 				} else {
 					raw[key] = json.RawMessage("null") // 显式清空白名单

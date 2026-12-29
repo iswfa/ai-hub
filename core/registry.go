@@ -556,6 +556,31 @@ func sourceKindVendorOf(a adapters.Adapter) (kind, vendor string) {
 	return
 }
 
+// localBridgeCapabilitySource 给本机桥如实标注能力来源：
+// 宿主手工勾选过 imageModelIds 且命中该模型 → manual；否则来自客户端/上游目录 → upstream。
+func localBridgeCapabilitySource(a adapters.Adapter, rawModel string) string {
+	sp, ok := a.(adapters.SettingsProvider)
+	if !ok {
+		return "upstream"
+	}
+	ids, _ := sp.Settings()["imageModelIds"].([]string)
+	if len(ids) == 0 {
+		if anyIDs, ok := sp.Settings()["imageModelIds"].([]any); ok {
+			for _, x := range anyIDs {
+				if s, ok := x.(string); ok {
+					ids = append(ids, s)
+				}
+			}
+		}
+	}
+	for _, x := range ids {
+		if x = strings.TrimPrefix(strings.TrimSpace(x), a.Info().ID+"/"); strings.EqualFold(x, rawModel) {
+			return "manual"
+		}
+	}
+	return "upstream"
+}
+
 func (r *Registry) Models(ctx context.Context) []map[string]any {
 	r.mu.RLock()
 	list := append([]adapters.Adapter(nil), r.adapters...)
@@ -605,6 +630,11 @@ func (r *Registry) Models(ctx context.Context) []map[string]any {
 				if vendor != "" {
 					entry["vendor"] = vendor
 				}
+			}
+			if m.CapabilitySource != "" {
+				entry["capabilitySource"] = m.CapabilitySource
+			} else {
+				entry["capabilitySource"] = localBridgeCapabilitySource(list[i], m.Raw)
 			}
 			if m.CreditMultiplier != nil {
 				entry["creditMultiplier"] = *m.CreditMultiplier

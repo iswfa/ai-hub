@@ -115,6 +115,12 @@ func registerSourceRoutes(mux *http.ServeMux, reg *core.Registry, mgr *openaiSou
 		}
 		s.ID = adapters.OpenAICompatSanitizeID(s.ID, s.Label)
 		s.BaseURL = strings.TrimRight(strings.TrimSpace(s.BaseURL), "/")
+		for _, b := range reg.Bridges() {
+			if b["id"] == s.ID {
+				writeJSON(w, 409, map[string]any{"ok": false, "error": "source id 与已注册的本机桥冲突：" + s.ID})
+				return
+			}
+		}
 		list := mgr.read()
 		for _, existing := range list {
 			if existing.ID == s.ID {

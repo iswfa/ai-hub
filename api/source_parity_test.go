@@ -146,3 +146,44 @@ func TestOpenAISourceFullHostContract(t *testing.T) {
 		t.Fatalf("delete failed: %d %s", st, body)
 	}
 }
+
+func TestAuditGaps(t *testing.T) {
+	reg := core.NewRegistry()
+	fake := &apiFakeAdapter{}
+	reg.Register(fake)
+	srv := httptest.NewServer(Server(reg, core.NewScan(reg), nil, t.TempDir()))
+	defer srv.Close()
+	call := func(method, path, body string) (int, string) {
+		t.Helper()
+		var rdr io.Reader
+		if body != "" {
+			rdr = strings.NewReader(body)
+		}
+		req, _ := http.NewRequest(method, srv.URL+path, rdr)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		return resp.StatusCode, string(raw)
+	}
+	// 本机桥模型也如实带 capabilitySource
+	st, body := call("GET", "/v1/models", "")
+	if st != 200 || !strings.Contains(body, `"capabilitySource":"upstream"`) {
+		t.Fatalf("local bridge capabilitySource missing: %d %s", st, body)
+	}
+	// 与本机桥同名的 source id 必须拒绝（防止覆盖本机桥）
+	st, body = call("POST", "/api/sources", `{"id":"fake","label":"冲突","baseUrl":"https://api.example.com/v1","apiKey":"sk-x","models":["m1"]}`)
+	if st == 200 {
+		t.Fatalf("bridge id collision should be rejected: %d %s", st, body)
+	}
+	// enabledSources 别名在子路由下也生效
+	st, body = call("PUT", "/api/routing/enabled", `{"enabledSources":["fake"]}`)
+	if st != 200 || !strings.Contains(body, `"fake"`) {
+		t.Fatalf("enabledSources alias failed: %d %s", st, body)
+	}
+}
