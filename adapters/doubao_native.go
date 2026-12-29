@@ -552,7 +552,10 @@ func (d *DoubaoNative) complete(ctx context.Context, model, text, reasoningEffor
 			for _, img := range images {
 				uri, uerr := client.UploadImage(ctx, real, img)
 				if uerr != nil {
-					uploadErr = fmt.Errorf("豆包图片上传失败: %w", uerr)
+					uploadErr = &MediaError{
+						Code: "media_upload_failed", Adapter: "doubao", Media: img.Name, Stage: "upload",
+						Message: fmt.Sprintf("豆包图片上传失败（%s）: %v", img.Name, uerr), Err: uerr,
+					}
 					break
 				}
 				cp := img

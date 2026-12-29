@@ -86,6 +86,8 @@ type ChatRequest struct {
 	// ProjectID / ProjectName 仅豆包项目模式使用（只能在创建会话时归属项目）。
 	ProjectID   string `json:"project_id,omitempty"`
 	ProjectName string `json:"project_name,omitempty"`
+	// MediaPolicy 是宿主对媒体回执的严格度："strict" = 任一项未送达即报错；空/其他 = 尽量发送 + 回执。
+	MediaPolicy string `json:"media_policy,omitempty"`
 }
 
 // ImageRequest 是 OpenAI Images API 形状的生图请求。
@@ -129,6 +131,9 @@ type Adapter interface {
 	Models(ctx context.Context) ([]Model, error)
 	// Chat 把一次对话转发给桥的 /v1/chat/completions，返回原始 JSON 响应体。
 	Chat(ctx context.Context, req ChatRequest) ([]byte, error)
+	// MediaCapabilities 声明「该桥 + 该模型」经 hub 端到端可用的媒体能力（/v1/models 的 media 字段来源）。
+	// model 是原始模型 id（不带桥前缀）；实现必须如实：无法确认支持就返回不支持。
+	MediaCapabilities(model string) MediaCapabilities
 	// Login 触发登录流程。返回给宿主 UI 的引导数据：
 	//   {"mode":"qr","image":"data:image/png;base64,..."}  扫码
 	//   {"mode":"form","fields":["phone","password"]}      表单

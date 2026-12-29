@@ -70,6 +70,9 @@ type Dumate struct {
 	catMu     sync.Mutex
 	catModels []Model
 	catAt     time.Time
+	// 媒体能力：网关 /models 里 modalities.input 含 image 的模型（随目录一起刷新）。
+	imgMu     sync.RWMutex
+	imgModels map[string]bool
 
 	// 429 冷却（按 账号+模型，避免重复请求延长上游惩罚窗口）。
 	coolMu sync.Mutex
@@ -545,6 +548,12 @@ func (d *Dumate) gatewayModels(ctx context.Context) ([]Model, error) {
 			continue
 		}
 		seen[id] = true
+		d.imgMu.Lock()
+		if d.imgModels == nil {
+			d.imgModels = map[string]bool{}
+		}
+		d.imgModels[id] = hasModality(inputModalities, "image")
+		d.imgMu.Unlock()
 		name, _ := rec["name"].(string)
 		if strings.TrimSpace(name) == "" {
 			name = id

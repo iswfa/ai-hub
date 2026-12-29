@@ -59,6 +59,9 @@ type WorkBuddy struct {
 	settingsLoaded bool
 	// imageModelIDsSet 表示用户显式保存过 imageModelIds（含空数组）；未保存才用默认预选。
 	imageModelIDsSet bool
+	// 媒体能力：Models() 里按上游 supportsImages + imageModelIds 算出的模型识图结果。
+	mediaMu     sync.RWMutex
+	mediaImages map[string]bool
 }
 
 // wbAuthFile 是官方认证文件的（相关）结构。
@@ -479,6 +482,12 @@ func (w *WorkBuddy) Models(ctx context.Context) ([]Model, error) {
 					supportsImages, _ := t["supportsImages"].(bool)
 					platformNo, hasPlatformFlag := t["supportsImages"].(bool)
 					inputModalities := w.wbInputModalities(id, supportsImages, hasPlatformFlag && !platformNo)
+					w.mediaMu.Lock()
+					if w.mediaImages == nil {
+						w.mediaImages = map[string]bool{}
+					}
+					w.mediaImages[id] = hasModality(inputModalities, "image")
+					w.mediaMu.Unlock()
 					// reasoning 档位：照 DSH parseReasoning，支持复数 supportedEfforts 与单数 effort 两种形态。
 					var reasoning *ModelReasoning
 					if rv, ok := t["reasoning"].(map[string]any); ok {

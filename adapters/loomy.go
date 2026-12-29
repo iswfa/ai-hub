@@ -53,6 +53,10 @@ type Loomy struct {
 	// 429 冷却（按 账号+路径+模型；避免重复请求延长上游惩罚窗口）。
 	coolMu sync.Mutex
 	cool   map[string]loomyCool
+
+	// 模型目录里各模型是否可识图（capabilities.vision && input_modalities 含 image）。
+	mediaMu     sync.RWMutex
+	mediaImages map[string]bool
 }
 
 type loomyCool struct {
@@ -223,11 +227,46 @@ func (l *Loomy) Models(ctx context.Context) ([]Model, error) {
 	if err := json.Unmarshal(body, &j); err != nil {
 		return nil, err
 	}
-	out := make([]Model, 0, len(j.Data))
-	for _, m := range j.Data {
+	out, images := loomyCatalogModels(j.Data)
+	l.mediaMu.Lock()
+	l.mediaImages = images
+	l.mediaMu.Unlock()
+	return out, nil
+}
+
+// loomyCatalogModels 解析上游 /models（照 DSH dsh-connect-loomy-pro 的 catalog.ts）：
+//   - 只收 type=chat、protocol=openai_chat、输出含 text 的模型；排除 auto（上游对未知模型
+//     会静默回落 spark-x2.6 并计费，不能放进来）；
+//   - context_length → contextWindow；capabilities.vision && input_modalities 含 image → 可识图；
+//   - reasoning_efforts / default_reasoning_effort → 推理档位；
+//   - billing_effective_multiplier / billing_multiplier 或名称里的 (xN) → 倍率。
+func loomyCatalogModels(list []map[string]any) ([]Model, map[string]bool) {
+	out := make([]Model, 0, len(list))
+	images := map[string]bool{}
+	for _, m := range list {
 		id, _ := m["id"].(string)
-		if id == "" {
+		id = strings.TrimSpace(id)
+		if id == "" || strings.EqualFold(id, "auto") {
 			continue
+		}
+		if typ, _ := m["type"].(string); !strings.EqualFold(strings.TrimSpace(typ), "chat") {
+			continue
+		}
+		if proto, _ := m["protocol"].(string); strings.TrimSpace(proto) != "openai_chat" {
+			continue
+		}
+		caps, _ := m["capabilities"].(map[string]any)
+		if outs, ok := caps["output_modalities"].([]any); ok && len(outs) > 0 {
+			hasText := false
+			for _, o := range outs {
+				if s, ok := o.(string); ok && s == "text" {
+					hasText = true
+					break
+				}
+			}
+			if !hasText {
+				continue
+			}
 		}
 		// 上游在 billing_effective_multiplier / billing_multiplier 里给倍率
 		// （照 dsh-connect-desktop 的 catalog.ts）；没有就留 nil。
@@ -247,20 +286,67 @@ func (l *Loomy) Models(ctx context.Context) ([]Model, error) {
 			mult = multiplierFromText(label)
 		}
 		var ctxWindow int
-		for _, k := range []string{"contextWindow", "context_window", "contextLength", "maxContext", "total_window_size"} {
+		for _, k := range []string{"context_length", "contextWindow", "context_window", "contextLength", "maxContext", "total_window_size"} {
 			if n, ok := numberValue(m[k]); ok && n > 0 {
 				ctxWindow = int(n)
 				break
 			}
 		}
-		out = append(out, Model{ID: "loomy/" + id, Raw: id, Bridge: "loomy", Label: label, CreditMultiplier: mult, ContextWindow: ctxWindow})
+		vision := false
+		if caps != nil {
+			v, _ := caps["vision"].(bool)
+			hasImg := false
+			if inputs, ok := caps["input_modalities"].([]any); ok {
+				for _, x := range inputs {
+					if s, ok := x.(string); ok && s == "image" {
+						hasImg = true
+						break
+					}
+				}
+			}
+			vision = v && hasImg
+		}
+		images[id] = vision
+		mods := []string{"text"}
+		if vision {
+			mods = append(mods, "image")
+		}
+		var levels []string
+		if arr, ok := m["reasoning_efforts"].([]any); ok {
+			for _, x := range arr {
+				if s, ok := x.(string); ok && strings.TrimSpace(s) != "" {
+					levels = append(levels, s)
+				}
+			}
+		}
+		var reasoning *ModelReasoning
+		if len(levels) > 0 {
+			def, _ := m["default_reasoning_effort"].(string)
+			canDisable := false
+			for _, e := range levels {
+				if e == "none" || e == "off" {
+					canDisable = true
+					break
+				}
+			}
+			reasoning = &ModelReasoning{SupportedEfforts: levels, DefaultEffort: def, CanDisableThinking: canDisable}
+		}
+		out = append(out, Model{
+			ID: "loomy/" + id, Raw: id, Bridge: "loomy", Label: label,
+			CreditMultiplier: mult, ContextWindow: ctxWindow,
+			InputModalities: mods, ReasoningLevels: levels, Reasoning: reasoning,
+		})
 	}
-	return out, nil
+	return out, images
 }
 
 func (l *Loomy) Chat(ctx context.Context, req ChatRequest) ([]byte, error) {
+	msgs, err := loomyInlineImageURLs(ctx, l.client, req.Messages)
+	if err != nil {
+		return nil, err
+	}
 	payload := map[string]any{
-		"model": req.Model, "messages": req.Messages, "stream": false,
+		"model": req.Model, "messages": msgs, "stream": false,
 	}
 	if req.Temperature != nil {
 		payload["temperature"] = *req.Temperature

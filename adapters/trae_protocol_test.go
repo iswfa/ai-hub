@@ -28,6 +28,7 @@ func TestTraeParseCatalog(t *testing.T) {
 			"name":                    "deepseek-v4.1-flash",
 			"display_name":            "DeepSeek V4.1 Flash",
 			"context_window_tokens":   map[string]any{"dev": 116000, "max": 1000000},
+			"max_mode":                true,
 			"features":                string(featJSON),
 			"multimodal":              true,
 			"config_source":           1,
@@ -66,6 +67,57 @@ func TestTraeParseCatalog(t *testing.T) {
 	}
 	if models[1].Name != "glm-5.2" {
 		t.Fatalf("fallback name wrong: %s", models[1].Name)
+	}
+}
+
+func TestTraeParseCatalogMaxModeGate(t *testing.T) {
+	list := []any{
+		map[string]any{
+			"name": "a", "context_window_tokens": map[string]any{"dev": 256000, "max": 1000000}, "max_mode": true,
+		},
+		map[string]any{
+			"name": "b", "context_window_tokens": map[string]any{"dev": 256000, "max": 1000000}, "max_mode": false,
+		},
+		map[string]any{
+			"name": "c", "context_window_tokens": map[string]any{"dev": 200000, "max": 0},
+		},
+	}
+	ms := TraeParseCatalog(list, "solo_agent")
+	if len(ms) != 3 {
+		t.Fatalf("want 3 models, got %d", len(ms))
+	}
+	if ms[0].ContextWindow != 256000 || ms[0].MaxContextWindow != 1000000 {
+		t.Fatalf("max_mode=true should expose max: %+v", ms[0])
+	}
+	if ms[1].ContextWindow != 256000 || ms[1].MaxContextWindow != 0 {
+		t.Fatalf("max_mode=false must not expose max: %+v", ms[1])
+	}
+	if ms[2].ContextWindow != 200000 || ms[2].MaxContextWindow != 0 {
+		t.Fatalf("missing max_mode must not expose max: %+v", ms[2])
+	}
+}
+
+func TestTraeMergeCatalogRows(t *testing.T) {
+	prev := TraeCatalogModel{ID: "m", ContextWindow: 256000, MaxContextWindow: 1000000, Multimodal: false}
+	cand := TraeCatalogModel{ID: "m", ContextWindow: 256000, MaxContextWindow: 0, Multimodal: true}
+	got := traeMergeCatalogRows(prev, cand)
+	if got.MaxContextWindow != 1000000 || got.ContextWindow != 256000 {
+		t.Fatalf("row with max must win: %+v", got)
+	}
+	if !got.Multimodal {
+		t.Fatalf("multimodal should be OR-ed: %+v", got)
+	}
+	// 两个都有 max：大的胜
+	a := TraeCatalogModel{ID: "m", MaxContextWindow: 1000000, ContextWindow: 200000}
+	b := TraeCatalogModel{ID: "m", MaxContextWindow: 500000, ContextWindow: 300000}
+	if got := traeMergeCatalogRows(a, b); got.MaxContextWindow != 1000000 {
+		t.Fatalf("larger max must win: %+v", got)
+	}
+	// 都没 max：dev 大的胜
+	a = TraeCatalogModel{ID: "m", ContextWindow: 200000}
+	b = TraeCatalogModel{ID: "m", ContextWindow: 256000}
+	if got := traeMergeCatalogRows(a, b); got.ContextWindow != 256000 {
+		t.Fatalf("larger dev must win: %+v", got)
 	}
 }
 

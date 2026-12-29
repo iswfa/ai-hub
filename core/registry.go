@@ -5,6 +5,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -332,9 +333,10 @@ func (r *Registry) Models(ctx context.Context) []map[string]any {
 			if len(m.ContextBudgetOptions) > 0 {
 				entry["contextBudgetOptions"] = m.ContextBudgetOptions
 			}
-			if len(m.InputModalities) > 0 {
-				entry["inputModalities"] = m.InputModalities
-			}
+			// 媒体能力以适配器实测声明为准（不是上游 metadata）：media 对象 + 推导的 inputModalities。
+			caps := list[i].MediaCapabilities(m.Raw)
+			entry["media"] = caps
+			entry["inputModalities"] = adapters.MediaInputModalities(caps)
 			out = append(out, entry)
 		}
 	}
@@ -370,7 +372,17 @@ func (r *Registry) GenerateImage(ctx context.Context, req adapters.ImageRequest)
 
 // Chat 按用户排序的桥优先级路由；某桥失败（号池耗尽/上游拒绝）自动切下一桥。
 // model 形如 "loomy/spark-x" 时只走指定桥；"auto" 或无前缀按 order 逐桥尝试。
+// 这是不带媒体回执的兼容入口；/v1/chat/completions 走 ChatWithMedia。
 func (r *Registry) Chat(ctx context.Context, req adapters.ChatRequest) ([]byte, error) {
+	out, _, err := r.ChatWithMedia(ctx, req, newMediaRequestID())
+	return out, err
+}
+
+// ChatWithMedia 是带媒体统一处理的对话入口：
+// 宿主消息里的 image_url / file 分块按「路由到的桥 + 模型」的真实能力校验后交给适配器，
+// 返回统一 media 回执（收到的、送达的、文本兜底的、被丢弃的、错误）。
+func (r *Registry) ChatWithMedia(ctx context.Context, req adapters.ChatRequest, requestID string) ([]byte, adapters.MediaReceipt, error) {
+	receipt := adapters.NewMediaReceipt(requestID)
 	bridgeID, raw := splitModel(req.Model)
 	list := r.ordered()
 
@@ -389,7 +401,7 @@ func (r *Registry) Chat(ctx context.Context, req adapters.ChatRequest) ([]byte, 
 		for _, a := range list {
 			if a.Info().ID == bridgeID {
 				if !a.State().LoggedIn {
-					return nil, fmt.Errorf("桥 %s 还没登录", bridgeID)
+					return nil, receipt, fmt.Errorf("桥 %s 还没登录", bridgeID)
 				}
 				model := raw
 				if model == "" || model == "auto" {
@@ -400,12 +412,10 @@ func (r *Registry) Chat(ctx context.Context, req adapters.ChatRequest) ([]byte, 
 						model = "auto"
 					}
 				}
-				one := req
-				one.Model = model
-				return a.Chat(ctx, one)
+				return r.chatOne(ctx, a, model, req, requestID)
 			}
 		}
-		return nil, fmt.Errorf("找不到桥 %s", bridgeID)
+		return nil, receipt, fmt.Errorf("找不到桥 %s", bridgeID)
 	}
 
 	// 无指定：按用户顺序逐桥尝试（每桥内部自己轮号；号用完返回 error → 下一桥）
@@ -414,6 +424,7 @@ func (r *Registry) Chat(ctx context.Context, req adapters.ChatRequest) ([]byte, 
 		want = ""
 	}
 	var lastErr error
+	lastReceipt := receipt
 	tried := 0
 	for _, a := range list {
 		if !a.State().LoggedIn {
@@ -441,19 +452,48 @@ func (r *Registry) Chat(ctx context.Context, req adapters.ChatRequest) ([]byte, 
 				model = "auto"
 			}
 		}
-		one := req
-		one.Model = model
 		tried++
-		out, err := a.Chat(ctx, one)
+		out, rc, err := r.chatOne(ctx, a, model, req, requestID)
 		if err == nil {
-			return out, nil
+			return out, rc, nil
 		}
 		lastErr = fmt.Errorf("桥 %s: %w", a.Info().ID, err)
+		lastReceipt = rc
+		// 媒体类错误（能力不匹配/超限/上传失败）不再换桥重试：换了桥也可能重复上传或掩盖原因。
+		var me *adapters.MediaError
+		if errors.As(err, &me) {
+			return nil, rc, err
+		}
 	}
 	if lastErr != nil {
-		return nil, fmt.Errorf("所有桥均失败（试了 %d 个）：%w", tried, lastErr)
+		return nil, lastReceipt, fmt.Errorf("所有桥均失败（试了 %d 个）：%w", tried, lastErr)
 	}
-	return nil, fmt.Errorf("找不到可用桥处理模型 %q（都没登录或没有该模型）", req.Model)
+	return nil, lastReceipt, fmt.Errorf("找不到可用桥处理模型 %q（都没登录或没有该模型）", req.Model)
+}
+
+// chatOne 对单个桥 + 单个模型做媒体处理并转发。
+func (r *Registry) chatOne(ctx context.Context, a adapters.Adapter, model string, req adapters.ChatRequest, requestID string) ([]byte, adapters.MediaReceipt, error) {
+	hasMedia := messagesHaveMedia(req.Messages)
+	if hasMedia {
+		// 预热模型目录缓存：搭子/WorkBuddy 的「每模型能不能识图」来自目录元数据。
+		_ = r.modelsFor(ctx, a)
+	}
+	caps := a.MediaCapabilities(model)
+	msgs, receipt, merr := prepareMedia(req.Messages, caps, req.MediaPolicy, requestID, a.Info().ID)
+	if merr != nil {
+		return nil, receipt, merr
+	}
+	one := req
+	one.Model = model
+	one.Messages = msgs
+	out, err := a.Chat(ctx, one)
+	if err != nil {
+		if hasMedia || receipt.Received.Images+receipt.Received.Files > 0 {
+			return nil, receipt, mediaAdapterError(err, &receipt, a.Info().ID)
+		}
+		return nil, receipt, err
+	}
+	return out, receipt, nil
 }
 
 // ListAccounts 返回某桥的账号明细（可选接口；不支持的桥返回 nil）。
@@ -468,6 +508,32 @@ func (r *Registry) ListAccounts(id string) []map[string]any {
 		return l.ListAccounts()
 	}
 	return nil
+}
+
+// ExportAccounts 导出某桥的账号转移记录（仅支持 AccountExporter 的桥）。
+func (r *Registry) ExportAccounts(id string, ids []string) ([]map[string]any, error) {
+	a, ok := r.get(id)
+	if !ok {
+		return nil, fmt.Errorf("没有这个桥：%s", id)
+	}
+	e, ok := a.(adapters.AccountExporter)
+	if !ok {
+		return nil, fmt.Errorf("%s 不支持导出账号", id)
+	}
+	return e.ExportAccounts(ids)
+}
+
+// ImportAccounts 导入账号转移文件（仅支持 AccountImporter 的桥）。
+func (r *Registry) ImportAccounts(id string, data []byte) (map[string]any, error) {
+	a, ok := r.get(id)
+	if !ok {
+		return nil, fmt.Errorf("没有这个桥：%s", id)
+	}
+	im, ok := a.(adapters.AccountImporter)
+	if !ok {
+		return nil, fmt.Errorf("%s 不支持导入账号", id)
+	}
+	return im.ImportAccounts(data)
 }
 
 // SetAccountOrder 把号级顺序转给支持它的桥（如豆包号池）。

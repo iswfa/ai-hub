@@ -26,6 +26,51 @@
 
 ## 最近更新（2026-12-29）
 
+- **媒体输入统一接口（宿主接入标准，`E:\walingo\docs\Hub媒体接口统一要求.md` 的 hub 侧实现）**：
+  宿主仍用 OpenAI 多模态 messages（`image_url` / `file`，可出现在任意消息），hub 统一收集、校验、
+  按桥翻译并返回 `media` 回执。新增：`/v1/models` 每模型 `media` 能力对象 + 由能力推导的
+  `inputModalities`；`x-request-id` 与响应顶层 `media`；稳定错误码；结构化媒体日志；
+  `media_policy:"strict"`。各桥真实能力（不能实测的一律声明不支持）：
+  - 豆包：识图模型支持图片（6 张 / 单张 24MB，历史图由 hub 聚合到本次请求上传）；文件不原生支持，
+    文本类在 hub 层抽末尾 6000 字注入，二进制进 `dropped`。
+  - 搭子 / WorkBuddy：目录标记可识图的模型支持图片（保守声明 1 张 / 8MB；多张上限未逐项实测）；
+    文本类文件走 hub 文本兜底。
+  - Loomy：按上游 `/models` 的 `capabilities.vision && input_modalities 含 image` 声明识图
+    （实测 GLM-5.3-Flash 可识图、spark-x2.6 纯文本）；图片走 `image_url` + data URL，
+    http(s) 图片由 hub 下载转 data URL（客户端上限 10MB）；50 张 / 单张 10MB；
+    模型过滤对齐 DSH loomy 插件（只要 `type=chat` + `protocol=openai_chat`、输出含 text、排除 `auto`）；
+    `context_length` → `contextWindow`（1M 等真实值），`reasoning_efforts` → 推理档位。
+  - Trae（对齐 DSH `dsh-connect-trae` 4.20.6）：
+    - **对话主路径改为 agent-v5**（`POST /api/agent/v5/generate`，请求体 AES-256-GCM 密封，
+      模板内嵌 `adapters/trae_v5_template.json`；SSE 解析 `output_text_delta`/`reasoning_delta`/
+      `request_completion`/`token_usage`/`error`）。从 2026-12-26 起 CN 旧 agent-v3 会直接
+      403/4011；只有 v5 端点/模型不存在（404/5900000）才回退 v3（v3 仍补齐 `available_tool_list`
+      16 个占位槽、`X-Helios`/`X-Medusa` 与设备指纹头）。
+    - **图片**：agent-v3 资源上传（`get_resource_upload_url` → PUT(CRC32) →
+      `commit_resource_upload_result`）→ `image_id` 放进 `query` / `user_input.messages`（v5 放
+      `input.user_message.messages`）；`multimodal===true` 或 `imageModelIds` 勾选的模型可识图；
+      50 张 / 单张 8MB / 单次总 20MB；历史图也上传送达。
+    - **登录态完全由 hub 自管（不依赖 DSH 插件）**：凭据来源是 Trae 桌面客户端各 edition 的
+      `storage.json`（iCubeAuthInfo 解密）＋ hub 自己的 `<dataDir>/trae-auth-pool.json`
+      （0600，保存刷新后的 token 与历史账号；每次读取/启动时与桌面登录合并，同一账号取更新的一份）。
+      不再读取 `~/.dsh/.trae-auth.cn.json`。
+    - **token 刷新**（照 DSH trae 的 ExchangeToken）：当前契约带设备 RSA 签名 DeviceProof，失败回退
+      legacy 契约；access token 到期前 2 分钟自动刷新、聊天 401 时刷新后重试同一账号，结果写入 hub 的
+      pool 文件。设备指纹从桌面 `storage.json` 取：`x-machine-id` = `telemetry.machineId`
+      （`machineid` 文件兜底）；`x-device-id` = device-center 条目 `iCubeAuthInfo://icube-dc:<id>`
+      （其次 `telemetry.devDeviceId`，最后 `sha256(machineId)[:32]`）。**这一步与 DSH 插件一致**；
+      此前用 `sha256(machineid)` 当设备号会被上游当异常流量（v5 返回 rate limit）。
+    - 账号池失败可换号（最多 6 个账号），并支持宿主手动切号（`SetActiveAccount`，账号 id 形如 `trae-0`）。
+    - **账号导入/导出**（与 DSH 插件的账号转移格式互通）：`POST /api/bridges/trae/accounts/export`
+      （body `{"ids":["trae-0"]}`，返回 JSON 数组，字段含 `access_token`/`refresh_token`/`uid`/
+      `nickname`/`domain`/`expiresAt`/`auth_raw` 等；**含 token，注意保管**）；
+      `POST /api/bridges/trae/accounts/import`（接受数组、`{accounts:[...]}` 或 `{text:"<数组>"}`；
+      按 userId 合并，只接受 CN 区域记录，其它区域计入 skipped；返回 `imported/skipped/total`）。
+    - **目录/上下文修正**：`max_mode=true` 的 Max 档不再被后面的 `chat_v3` 行覆盖
+      （`contextBudgetOptions` 恢复 dev/500K/Max）；`mcp_tool_name` 发 `{}`（原来 `[]` 会被网关 400）。
+  - OpenAI 兼容源：不属于 hub 桥，仍由宿主自管（BYOK 直连）。
+- 媒体接口实现文件：`adapters/media.go`（能力/回执/错误类型）、`adapters/media_caps.go`（各桥能力）、
+  `core/media.go`（收集/裁剪/文本兜底）、`core/media_errors.go`、`api/media.go`（错误/回执/日志）。
 - **WorkBuddy 自定义安装路径自动发现**（`adapters/workbuddy_findexe.go` +
   `adapters/workbuddy_discover_windows.go`）：原来只查 `LOCALAPPDATA`/`ProgramFiles(x86)` 下的
   标准根目录，装在 `C:\wk\WorkBuddy` 这类自定义位置时找不到 exe。现在 `wbFindExe` 按以下顺序发现：
@@ -171,8 +216,8 @@ HUB_URL=http://127.0.0.1:64089
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/v1/models` | 聚合所有已登录桥的模型，`id` 带桥前缀 |
-| POST | `/v1/chat/completions` | 按 `model` 前缀路由到对应桥 |
+| GET | `/v1/models` | 聚合所有已登录桥的模型，`id` 带桥前缀；每模型带 `inputModalities` 与 `media` 能力对象 |
+| POST | `/v1/chat/completions` | 按 `model` 前缀路由到对应桥；支持统一媒体输入，响应带 `media` 回执 |
 
 模型 id 形如 `loomy/spark-x`。不带前缀时按上游原始 id 在所有桥里找。
 转发时会自动把前缀剥掉，桥收到的是它认识的原始 id。
@@ -182,6 +227,83 @@ curl http://127.0.0.1:64089/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"loomy/spark-x","messages":[{"role":"user","content":"你好"}]}'
 ```
+
+### 媒体输入统一接口（宿主接入标准，2026-12-29 起）
+
+任何宿主（WaLingo 或未来其它软件）只按这一套标准接 hub；**不要自己按桥搬图片/抽文件**，
+也不要假设某个下游客户端认 OpenAI 多模态数组——那是 hub 适配器的事。
+
+**请求**：继续用 OpenAI `messages`；`content` 可以是字符串，也可以是多模态数组，
+图片 `{"type":"image_url","image_url":{"url":"data:image/...;base64,..."}}`（或 http(s) URL）、
+文件 `{"type":"file","file":{"filename":"app.log","mime_type":"text/plain","file_data":"data:text/plain;base64,..."}}`，
+**可以出现在任意一条消息里**。可选顶层 `"media_policy":"strict"`（默认「尽量发送 + 明确回执」；
+strict 时任一媒体未送达即报错）。`detail` 等额外字段忽略、不报错。
+
+**响应**：`x-request-id` 响应头 + 顶层 `media` 回执（非流式；hub 目前对 `stream:true` 也只回非流式 JSON，含同样回执）：
+
+```json
+"media": {
+  "requestId": "req-...",
+  "received":  {"images": 5, "files": 2},
+  "delivered": {"images": 5, "files": 0},
+  "textFallback": [{"filename": "app.log", "chars": 6000, "truncated": true}],
+  "dropped": [{"kind": "file", "filename": "photo.pdf", "reason": "unsupported_file"}],
+  "errors": []
+}
+```
+
+- 媒体没有真正送到模型就一定会在 `dropped` / `textFallback` 里体现，不会静默消失。
+- 文本类文件（`text/*` 与 `.log/.txt/.json/.md/.csv/.xml/.yaml/.js/.ts/.py/.html/.css` 等）统一由 hub
+  抽出末尾 `maxTextFallbackChars` 字、带文件名注入上下文；二进制文件在当前没有桥支持原生上传 →
+  默认进 `dropped`（strict 时返回 `unsupported_media`）。
+- 图片超过模型上限：按消息顺序保留**最新 N 张**，更早的进 `dropped`（strict 时 `media_count_exceeded`）；
+  单张 data URI 超过 `maxImageBytes` 进 `dropped`（strict 时 `media_too_large`）。
+- 模型不支持该模态（如纯文本模型收到图片）：直接 `400 unsupported_media`，不会转给上游。
+
+**能力发现**：`GET /v1/models` 每个模型带：
+
+```json
+{
+  "id": "doubao/auto",
+  "inputModalities": ["text", "image", "file"],
+  "media": {
+    "maxImages": 6, "maxImageBytes": 25165824,
+    "maxFiles": 3, "maxFileBytes": 8388608, "maxTextFallbackChars": 6000,
+    "supportsHistoryImages": true, "supportsNativeFiles": false, "fileTextFallback": true
+  }
+}
+```
+
+宿主请**只按这里声明的能力送媒体**（引擎/前端据此控制识图开关、张数上限与文件入口）；
+hub 的声明以「经这条桥能真正送到模型」为准，不拿上游模型 metadata 虚报：
+
+| 桥 | 图片 | 文件 |
+|---|---|---|
+| 豆包 | 识图模型支持（6 张 / 单张 24MB；历史消息的图由 hub 聚合上传） | 不原生；文本类 hub 抽文本（末尾 6000 字），二进制 `dropped` |
+| 百度搭子 | 目录标 `image` 的模型支持（保守声明 1 张 / 8MB） | 同上（文本兜底） |
+| WorkBuddy | 目录/`imageModelIds` 判定的识图模型支持（保守声明 1 张 / 8MB） | 同上 |
+| 讯飞 Loomy | 上游 `capabilities.vision && input_modalities` 含 `image` 的 chat 模型（50 张 / 单张 10MB；http 图由 hub 转 data URL） | 文本兜底 |
+| Trae | agent-v3 资源上传；`multimodal` 或 `imageModelIds` 勾选的模型（50 张 / 单张 8MB / 单次总 20MB） | 文本兜底 |
+| OpenAI 兼容源 | 不属于 hub（宿主自管 BYOK），hub 不提供该桥 | — |
+
+**错误响应**（媒体相关，错误对象在 `error` 下）：
+
+```json
+{"error": {
+  "code": "unsupported_media", "message": "当前模型不支持 image 输入",
+  "type": "invalid_request_error", "adapter": "trae", "stage": "parse",
+  "media": {"requestId": "req-...", "received": {...}, "delivered": {...},
+             "textFallback": [], "dropped": [{"kind": "image", "reason": "unsupported_image"}], "errors": []}
+}}
+```
+
+稳定 code：`unsupported_media`、`media_count_exceeded`、`media_too_large`、`media_upload_failed`、
+`adapter_media_error`、`invalid_media_part`。上传/适配器失败时附 `adapter`、`filename`（失败的媒体名）、
+`stage`（parse / upload / commit / provider）与 `media.requestId`。
+
+**日志**：每次 `/v1/chat/completions` 向 stderr 写一行 JSON：
+`requestId, bridge, model, stream, received, delivered, textFallback, dropped, stage, errorCode, errorMessage, latencyMs`
+（文件名最多 80 字符，不含 base64/文件正文/密钥）。设 `HUB_MEDIA_DEBUG=1` 会额外输出逐条媒体处理阶段日志。
 
 ---
 
@@ -212,6 +334,22 @@ if sc.Scan() { /* 解析 HUB_PORT=xxxxx */ }
 
 两边用**同一套契约**，UI 各写各的。
 
+### 宿主接入原则（所有宿主通用，不针对某一个软件）
+
+hub 是组件：它能做什么、提供什么接口，一律由 HTTP 契约告诉宿主；宿主不按桥写分支。
+
+- **能力发现**：`GET /v1/models`（模型、`contextWindow`/`contextBudget`、`inputModalities`、`media` 媒体能力、
+  `reasoning` 等）、`GET /health`、`GET /api/bridges`、`GET /api/order`、`GET /api/bridges/{id}/settings`。
+  宿主 UI 的识图开关、图片张数、文件入口、上下文档位等一律按这些字段渲染，不要自己猜桥能力。
+- **对话**：`POST /v1/chat/completions`（OpenAI 兼容 + `media` 回执 + `x-request-id` + 稳定错误 `code`）。
+  请求失败请按 `error.code` 分支（不要解析 `message` 文案）。
+- **账号/额度/签到/设置**：`GET /api/bridges/{id}/accounts`、`GET /api/bridges/{id}/quota`、
+  `POST /api/checkin/...`、`GET/POST /api/bridges/{id}/settings` 等（见上面接口表）。
+  签到/抽奖、号池切号等能力由 hub 实现，宿主只负责展示与调用。
+- **媒体输入**：统一按上面「媒体输入统一接口」送 `messages` 并读取回执；不要按桥搬图、抽文件、
+  也不要假设下游客户端接受 OpenAI 多模态数组——那是适配器的事。
+- 新增一个宿主/新增一个桥都只面向这套契约；桥的差异只存在于 `adapters/`。
+
 ---
 
 ## 四、加一个桥
@@ -222,7 +360,9 @@ if sc.Scan() { /* 解析 HUB_PORT=xxxxx */ }
 reg.Register(adapters.NewLoomy("loomy", "讯飞 Loomy"))
 ```
 
-接口只有 7 个方法：`Info / Start / Stop / State / Models / Chat / Login`。
+接口方法：`Info / Start / Stop / State / Models / Chat / MediaCapabilities / Login / AutoCapture`。
+其中 `MediaCapabilities(model)` 声明经本桥这个模型能真正送达的图片/文件能力（`/v1/models` 的 `media` 来源），
+拿不准就返回不支持——不要为了好看虚报。
 适配器内部通常就是「spawn 桥进程 + 走它自己的 HTTP」，桥用什么语言写都无所谓。
 
 端口由 `core.Registry` 统一分配后传给 `Start(ctx, port)`，适配器**不要自己写死端口**。
@@ -265,7 +405,9 @@ bridges/doubao/ 桥运行时（doubao2api.exe + LICENSE）
 | POST | `/api/bridges/{id}/draw` | 当前活跃账号抽奖（搭子） |
 | POST | `/api/bridges/{id}/accounts/{accountId}/draw` | 单账号抽奖（搭子） |
 | GET | `/api/bridges/{id}/accounts/{accountId}/points?from=&to=&page=&limit=` | 近 30 天积分流水（搭子；from/to 为 YYYY-MM-DD） |
-| POST | `/api/bridges/{id}/accounts/{accountId}/active` | 切换该桥当前活跃账号（搭子 / Loomy / 豆包） |
+| POST | `/api/bridges/{id}/accounts/{accountId}/active` | 切换该桥当前活跃账号（搭子 / Loomy / 豆包 / Trae） |
+| POST | `/api/bridges/{id}/accounts/export` | 导出账号转移文件（目前 Trae；body `{"ids":["trae-0"]}`，返回 DSH 兼容 JSON 数组） |
+| POST | `/api/bridges/{id}/accounts/import` | 导入账号转移文件（目前 Trae；body 为数组 / `{accounts:[...]}` / `{text:"<数组>"}`，1MB 上限） |
 | GET / POST | `/api/automation` | 自动签到/自动抽奖配置（默认关闭，北京时间每天一次，配置存 `data/hub-automation.json`） |
 | POST | `/api/automation/run` | 立即执行 `{"task":"checkin"|"draw"}` |
 
@@ -273,6 +415,8 @@ bridges/doubao/ 桥运行时（doubao2api.exe + LICENSE）
 `supportsPoints`、`supportsAccountSwitch`。
 账号 id 可能含 `#`（如 `刑刑星#0`），放进 URL 时请 **encodeURIComponent**（`%23`）。
 `GET /v1/models` 的模型对象里新增 `creditMultiplier`（上游有就带，没有就不出现；0 表示免费）。
+> 账号导出接口会返回 access/refresh token（与 DSH 插件账号转移文件同格式），属于敏感数据：
+> 只在本机受信任的宿主里调用并妥善保管导出文件；建议设置 `HUB_API_TOKEN` 保护 `/api/*`。
 
 ### 层级关系：桥 = 厂商，厂商下面是号池，模型目录是厂商级的
 
@@ -542,7 +686,8 @@ WaLingo 侧原有的 `watl-crm/bridge-manager.js` 是**单桥**（spawn `bridge/
   - 其他桥：上游没给识图声明的保持不带。
 - **图片请求实测（2026-12-19）**：OpenAI `image_url` data URL 经 `/v1/chat/completions` 发给
   `dumate/qwen4-max`、`workbuddy/hy4flash`、`doubao/seed-2-2-preview` 均返回 200 并正确识别
-  红色图片。hub 不按 `inputModalities` 拦截图片，直接透传上游，由上游模型决定是否使用图片。
+  红色图片。（2026-12-29 起改为统一媒体接口：hub 按适配器声明的 `media` 能力校验/裁剪，
+  不再无条件透传上游；见「媒体输入统一接口」。）
 - **刻意不搬 DSH 的浏览器身份/relay/风控**：DSH 是浏览器扫码登录，凭据和浏览器指纹身份
   （aid/device_id/UA）绑定；hub 用的是豆包桌面客户端导入的登录态，身份是桌面端那一套。
   两者不是一套会话，硬套 DSH 浏览器身份会与导入 Cookie 的身份不匹配，还引入浏览器依赖；hub 用

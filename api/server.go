@@ -5,6 +5,7 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
+	"errors"
 	"io"
 	"io/fs"
 	"net/http"
@@ -36,6 +37,54 @@ func Server(reg *core.Registry, scan *core.Scan, shutdown func(), dataDir string
 	mux.HandleFunc("GET /api/bridges/{id}/accounts", func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
 		writeJSON(w, 200, map[string]any{"ok": true, "id": id, "accounts": reg.ListAccounts(id)})
+	})
+
+	// 账号转移（批量导出/导入，仅支持实现了 AccountExporter/AccountImporter 的桥，目前是 trae）。
+	// 导出文件与 DSH 插件同格式（JSON 数组，含 token）；响应就是数组本身，可直接存成文件。
+	mux.HandleFunc("POST /api/bridges/{id}/accounts/export", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		var p struct {
+			IDs []string `json:"ids"`
+		}
+		body, _ := io.ReadAll(io.LimitReader(r.Body, 64<<10))
+		if strings.TrimSpace(string(body)) != "" {
+			if json.Unmarshal(body, &p) != nil {
+				writeJSON(w, 400, map[string]any{"ok": false, "error": "请求不是合法 JSON"})
+				return
+			}
+		}
+		if len(p.IDs) == 0 {
+			for _, part := range strings.Split(r.URL.Query().Get("ids"), ",") {
+				if s := strings.TrimSpace(part); s != "" {
+					p.IDs = append(p.IDs, s)
+				}
+			}
+		}
+		recs, err := reg.ExportAccounts(id, p.IDs)
+		if err != nil {
+			writeJSON(w, 400, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, recs)
+	})
+	mux.HandleFunc("POST /api/bridges/{id}/accounts/import", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		const maxImport = 1 << 20
+		body, err := io.ReadAll(io.LimitReader(r.Body, maxImport+1))
+		if err != nil {
+			writeJSON(w, 400, map[string]any{"ok": false, "error": "读请求失败"})
+			return
+		}
+		if len(body) > maxImport {
+			writeJSON(w, 413, map[string]any{"ok": false, "error": "账号文件太大（上限 1MB）"})
+			return
+		}
+		res, err := reg.ImportAccounts(id, body)
+		if err != nil {
+			writeJSON(w, 400, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "result": res})
 	})
 
 	// 号级排序（某桥内部账号顺序）
@@ -411,25 +460,57 @@ func Server(reg *core.Registry, scan *core.Scan, shutdown func(), dataDir string
 		writeJSON(w, 200, map[string]any{"ok": true, "credits": res})
 	})
 	mux.HandleFunc("POST /v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
-		const maxChatBody = 8 << 20
+		// 媒体请求带 base64 图片/文件，不能再按旧的 8MB 截断；单张图上限见 /v1/models 的 media 声明。
+		const maxChatBody = 64 << 20
+		startedChat := time.Now()
+		requestID := newAPIRequestID()
+		w.Header().Set("X-Request-Id", requestID)
 		body, err := io.ReadAll(io.LimitReader(r.Body, maxChatBody+1))
 		if err != nil {
 			writeJSON(w, 400, map[string]any{"error": map[string]any{"message": "读请求失败", "type": "invalid_request_error"}})
+			logMediaRequest(requestID, "", "", false, "", adapters.NewMediaReceipt(requestID), "parse", "invalid_request_error", "读请求失败", time.Since(startedChat))
 			return
 		}
 		if len(body) > maxChatBody {
-			writeJSON(w, 413, map[string]any{"error": map[string]any{"message": "请求体太大", "type": "invalid_request_error"}})
+			msg := "请求体太大（媒体请求上限 64MB，请压缩图片或减少媒体数量）"
+			writeJSON(w, 413, map[string]any{"error": map[string]any{
+				"code": "media_too_large", "message": msg, "type": "invalid_request_error",
+				"media": adapters.NewMediaReceipt(requestID),
+			}})
+			logMediaRequest(requestID, "", "", false, "", adapters.NewMediaReceipt(requestID), "parse", "media_too_large", msg, time.Since(startedChat))
 			return
 		}
 		var req adapters.ChatRequest
 		if err := json.Unmarshal(body, &req); err != nil {
-			writeJSON(w, 400, map[string]any{"error": map[string]any{"message": "请求不是合法 JSON", "type": "invalid_request_error"}})
+			writeJSON(w, 400, map[string]any{"error": map[string]any{
+				"code": "invalid_media_part", "message": "请求不是合法 JSON", "type": "invalid_request_error",
+				"media": adapters.NewMediaReceipt(requestID),
+			}})
+			logMediaRequest(requestID, "", "", false, "", adapters.NewMediaReceipt(requestID), "parse", "invalid_media_part", "请求不是合法 JSON", time.Since(startedChat))
 			return
 		}
-		startedChat := time.Now()
-		out, err := reg.Chat(r.Context(), req)
+		out, receipt, err := reg.ChatWithMedia(r.Context(), req, requestID)
+		bridge := modelBridgePrefix(req.Model)
 		if err != nil {
+			var me *adapters.MediaError
+			if errors.As(err, &me) {
+				status := me.HTTPStatus
+				if status == 0 {
+					if me.Type == "upstream_error" {
+						status = 502
+					} else {
+						status = 400
+					}
+				}
+				if me.Adapter != "" {
+					bridge = me.Adapter
+				}
+				writeJSON(w, status, mediaErrorResponse(me, receipt))
+				logMediaRequest(requestID, bridge, req.Model, req.Stream, req.MediaPolicy, receipt, me.Stage, me.Code, me.Message, time.Since(startedChat))
+				return
+			}
 			writeJSON(w, 502, map[string]any{"error": map[string]any{"message": err.Error(), "type": "upstream_error"}})
+			logMediaRequest(requestID, bridge, req.Model, req.Stream, req.MediaPolicy, receipt, "provider", "upstream_error", err.Error(), time.Since(startedChat))
 			return
 		}
 		elapsed := time.Since(startedChat)
@@ -443,9 +524,11 @@ func Server(reg *core.Registry, scan *core.Scan, shutdown func(), dataDir string
 			tps := parsedUsage.Usage.CompletionTokens / elapsed.Seconds()
 			w.Header().Set("X-Hub-Tokens-Per-Second", strconv.FormatFloat(tps, 'f', 1, 64))
 		}
+		out = injectMediaReceipt(out, receipt)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(200)
 		w.Write(out)
+		logMediaRequest(requestID, bridge, req.Model, req.Stream, req.MediaPolicy, receipt, "", "", "", elapsed)
 	})
 
 	// OpenAI 兼容生图端点（对齐 DSH doubao-plus 的 /v1/images/generations；目前只有豆包支持）。

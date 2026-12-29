@@ -32,16 +32,13 @@ const (
 	doubaoMaxImages     = 6
 )
 
-// collectDoubaoImages 只取最新一条 user 消息里的 image_url（OpenAI 形状）。
-// data:base64 URI 和 http(s) URL 都支持；其余消息里的历史图片不重复上传（同 DSH）。
+// collectDoubaoImages 收集所有消息里的 image_url（OpenAI 形状），按消息顺序。
+// 豆包一次对话只收一组附件，历史消息里的图由 hub 统一聚合到本次请求上传
+// （不再是「只取最后一条 user」）。data:base64 URI 和 http(s) URL 都支持。
 func (d *DoubaoNative) collectDoubaoImages(ctx context.Context, messages []map[string]any) ([]doubao.ImageAttachment, error) {
-	for i := len(messages) - 1; i >= 0; i-- {
-		role, _ := messages[i]["role"].(string)
-		if role != "user" {
-			continue
-		}
-		parts := doubaoContentParts(messages[i]["content"])
-		var out []doubao.ImageAttachment
+	var out []doubao.ImageAttachment
+	for _, msg := range messages {
+		parts := doubaoContentParts(msg["content"])
 		for _, part := range parts {
 			url := doubaoImagePartURL(part)
 			if url == "" {
@@ -57,9 +54,8 @@ func (d *DoubaoNative) collectDoubaoImages(ctx context.Context, messages []map[s
 			img.Name = fmt.Sprintf("image-%d.%s", len(out)+1, doubaoImageExt(img.Format))
 			out = append(out, img)
 		}
-		return out, nil
 	}
-	return nil, nil
+	return out, nil
 }
 
 func doubaoContentParts(content any) []any {

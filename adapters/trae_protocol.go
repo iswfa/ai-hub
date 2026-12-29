@@ -144,13 +144,17 @@ func TraeParseCatalog(rawModels []any, function string) []TraeCatalogModel {
 		contextWindow := 0
 		maxContextWindow := 0
 		if cwt := traeRecord(m["context_window_tokens"]); cwt != nil {
-			if f, ok := traeFinitePositive(cwt["dev"]); ok {
-				contextWindow = int(f)
-			} else if f, ok := traeFinitePositive(cwt["max"]); ok {
-				contextWindow = int(f)
+			dev, devOK := traeFinitePositive(cwt["dev"])
+			max, maxOK := traeFinitePositive(cwt["max"])
+			maxMode, _ := m["max_mode"].(bool)
+			if devOK {
+				contextWindow = int(dev)
+			} else if maxMode && maxOK {
+				contextWindow = int(max)
 			}
-			if f, ok := traeFinitePositive(cwt["max"]); ok {
-				maxContextWindow = int(f)
+			// 照 DSH trae：只有 max_mode===true 时 max 才是可选的 Max 档（否则 max 字段不可信/等于 dev）。
+			if maxMode && maxOK {
+				maxContextWindow = int(max)
 			}
 		}
 		features := traeFeatures(m)
@@ -188,6 +192,32 @@ func TraeParseCatalog(rawModels []any, function string) []TraeCatalogModel {
 		out = append(out, *byID[id])
 	}
 	return out
+}
+
+// traeMergeCatalogRows 合并同一模型在不同 function 分组里的行（照 DSH trae preferStrongerRow）：
+// 有 Max 档的行胜过没有的；Max 大的胜；其次 dev 窗口大的胜。多模态标记取并集。
+// 之前直接 first/后写覆盖会让列在后面的 chat_v3 行（max_mode=false, max=0）把
+// solo_agent 里带 max=1M 的行覆盖掉，导致 /v1/models 丢掉 maxContextWindow 与上下文档位。
+func traeMergeCatalogRows(prev, cand TraeCatalogModel) TraeCatalogModel {
+	pick := prev
+	switch {
+	case cand.MaxContextWindow > 0 && prev.MaxContextWindow == 0:
+		pick = cand
+	case cand.MaxContextWindow == 0 && prev.MaxContextWindow > 0:
+		pick = prev
+	case cand.MaxContextWindow > 0 && prev.MaxContextWindow > 0 && cand.MaxContextWindow != prev.MaxContextWindow:
+		if cand.MaxContextWindow > prev.MaxContextWindow {
+			pick = cand
+		}
+	default:
+		if cand.ContextWindow > prev.ContextWindow {
+			pick = cand
+		}
+	}
+	if prev.Multimodal || cand.Multimodal {
+		pick.Multimodal = true
+	}
+	return pick
 }
 
 // traeContextBudgetOptions 可选的上下文预算档位（照 DSH trae contextBudgetOptions）：
@@ -772,59 +802,131 @@ func traeRandHex(n int) string {
 	return hex.EncodeToString(b)
 }
 
-// traeRenderContent 把 message.content（字符串或 [{type:text,text}]）渲染成文本。
+// traeContentParts 把 message.content 拆成 part 列表（字符串/[]any/[]map 都接受）。
+func traeContentParts(content any) []map[string]any {
+	switch t := content.(type) {
+	case []any:
+		out := make([]map[string]any, 0, len(t))
+		for _, p := range t {
+			if m := traeRecord(p); m != nil {
+				out = append(out, m)
+			}
+		}
+		return out
+	case []map[string]any:
+		return t
+	}
+	return nil
+}
+
+// mediaImagePartURL 识别 image 分块并取 URL。第二个返回值为「这是不是一个图片分块」
+// （即使 URL 为空也要占位编号，保证与上传顺序一致）。
+func mediaImagePartURL(m map[string]any) (string, bool) {
+	if m == nil {
+		return "", false
+	}
+	typ := strings.ToLower(traeStr(m["type"]))
+	isImage := typ == "image_url" || typ == "input_image" || typ == "image"
+	if _, ok := m["image_url"]; ok {
+		isImage = true
+	}
+	if !isImage {
+		return "", false
+	}
+	switch v := m["image_url"].(type) {
+	case string:
+		return strings.TrimSpace(v), true
+	case map[string]any:
+		if s := traeStr(v["url"]); s != "" {
+			return strings.TrimSpace(s), true
+		}
+	}
+	for _, k := range []string{"url", "image", "data"} {
+		if s := traeStr(m[k]); s != "" {
+			return strings.TrimSpace(s), true
+		}
+		if nested, ok := m[k].(map[string]any); ok {
+			if s := traeStr(nested["url"]); s != "" {
+				return strings.TrimSpace(s), true
+			}
+		}
+	}
+	return "", true
+}
+
+// traeRenderContentCounter 把 message.content 渲染成文本；counter 非 nil 时图片分块
+// 按出现顺序渲染成 [Image #N]（与上传给 agent-v3 的 image 列表顺序一致）。
+func traeRenderContentCounter(content any, counter *int) string {
+	if s, ok := content.(string); ok {
+		return s
+	}
+	var sb strings.Builder
+	for _, m := range traeContentParts(content) {
+		if _, isImg := mediaImagePartURL(m); isImg {
+			if counter != nil {
+				*counter++
+				sb.WriteString(fmt.Sprintf("[Image #%d]", *counter))
+			}
+			continue
+		}
+		if m["type"] == "text" || m["type"] == nil {
+			sb.WriteString(traeStr(m["text"]))
+		}
+	}
+	return sb.String()
+}
+
+// traeRenderContent 只渲染文本（图片不占位；用于 conversation_id 等不需要看图的地方）。
 func traeRenderContent(content any) string {
 	if s, ok := content.(string); ok {
 		return s
 	}
-	if arr, ok := content.([]any); ok {
-		var sb strings.Builder
-		for _, part := range arr {
-			if s, ok := part.(string); ok {
-				sb.WriteString(s)
-			} else if m := traeRecord(part); m != nil {
-				if m["type"] == "text" || m["type"] == nil {
-					sb.WriteString(traeStr(m["text"]))
-				}
-			}
+	var sb strings.Builder
+	for _, m := range traeContentParts(content) {
+		if _, isImg := mediaImagePartURL(m); isImg {
+			continue
 		}
-		return sb.String()
+		if m["type"] == "text" || m["type"] == nil {
+			sb.WriteString(traeStr(m["text"]))
+		}
 	}
-	return ""
+	return sb.String()
 }
 
 // traeFlattenMessages 分离 system 与对话；prompt 取最后一条 user，先前回合拼成历史前缀。
+// 图片按原消息顺序统一编号 [Image #N]（与 traeCollectImageInputs 的收集顺序一致）。
 func traeFlattenMessages(messages []map[string]any) (prompt, systemPrompt string) {
+	counter := 0
 	var systems []string
-	var turns []map[string]any
+	type traeTurn struct{ role, text string }
+	var turns []traeTurn
 	for _, m := range messages {
 		role := strings.ToLower(strings.TrimSpace(traeStr(m["role"])))
+		text := traeRenderContentCounter(m["content"], &counter)
 		if role == "system" || role == "developer" {
-			if t := traeRenderContent(m["content"]); t != "" {
-				systems = append(systems, t)
+			if text != "" {
+				systems = append(systems, text)
 			}
-		} else {
-			turns = append(turns, m)
+			continue
 		}
+		turns = append(turns, traeTurn{role: role, text: text})
 	}
 	systemPrompt = strings.Join(systems, "\n")
 	if len(turns) == 0 {
 		return "", systemPrompt
 	}
 	var history []string
-	for _, m := range turns[:len(turns)-1] {
-		role := strings.ToLower(strings.TrimSpace(traeStr(m["role"])))
-		text := traeRenderContent(m["content"])
-		if role == "assistant" {
-			if text != "" {
-				history = append(history, "Assistant: "+text)
+	for _, turn := range turns[:len(turns)-1] {
+		if turn.role == "assistant" {
+			if turn.text != "" {
+				history = append(history, "Assistant: "+turn.text)
 			}
-		} else if role == "user" {
-			history = append(history, "User: "+text)
+		} else if turn.role == "user" {
+			history = append(history, "User: "+turn.text)
 		}
 	}
 	last := turns[len(turns)-1]
-	prompt = traeRenderContent(last["content"])
+	prompt = last.text
 	if len(history) > 0 {
 		prompt = strings.Join(history, "\n") + "\nUser: " + prompt
 	}
@@ -891,10 +993,17 @@ func traeRenderVariables(uid, deviceId, modelKey, prompt, systemPrompt, appVersi
 	}
 }
 
-// TraeBuildAgentV3Body 构造 create_agent_task 请求体（文本对话，工具留空）。
-func TraeBuildAgentV3Body(messages []map[string]any, modelKey, accessToken, userID, deviceId, appVersion, reasoningEffort string, now time.Time) map[string]any {
+// TraeBuildAgentV3Body 构造 create_agent_task 请求体（文本+图片对话，工具留空）。
+// imageIDs 是按 [Image #N] 顺序上传后拿到的资源 id（空=纯文本）。
+func TraeBuildAgentV3Body(messages []map[string]any, modelKey, accessToken, userID, deviceId, appVersion, reasoningEffort string, now time.Time, imageIDs []string) map[string]any {
 	prompt, systemPrompt := traeFlattenMessages(messages)
-	queryBytes, _ := json.Marshal([]map[string]any{{"type": "text", "data": map[string]any{"content": prompt}}})
+	queryItems := []map[string]any{{"type": "text", "data": map[string]any{"content": prompt}}}
+	userInputMsgs := []map[string]any{{"type": "text", "text_content": prompt}}
+	for _, id := range imageIDs {
+		queryItems = append(queryItems, map[string]any{"type": "image", "data": map[string]any{"image_id": id}})
+		userInputMsgs = append(userInputMsgs, map[string]any{"type": "image", "image_id": id})
+	}
+	queryBytes, _ := json.Marshal(queryItems)
 	query := string(queryBytes)
 	variables := traeRenderVariables(userID, deviceId, modelKey, prompt, systemPrompt, appVersion, now)
 	varBytes, _ := json.Marshal(variables)
@@ -906,6 +1015,13 @@ func TraeBuildAgentV3Body(messages []map[string]any, modelKey, accessToken, user
 	}
 	if appVersion == "" {
 		appVersion = "3.4.38"
+	}
+	// Trae CN 2026-12-26 起 create_agent_task 对 available_tool_list 做数量校验：
+	// 0/9 项都会 HTTP 403 + 4011 access_rejected [U002]，10/16 项才 200。
+	// 照 DSH trae 的 availableToolListForUpstream 补足到 16 个占位槽（未声明工具不会被调用）。
+	toolSlots := make([]any, 0, 16)
+	for i := 0; i < 16; i++ {
+		toolSlots = append(toolSlots, fmt.Sprintf("__trae_client_tool_slot_%d", i))
 	}
 	body := map[string]any{
 		"agent_id": nil, "tunnel_id": nil, "is_custom_model": false, "provider": "",
@@ -920,11 +1036,12 @@ func TraeBuildAgentV3Body(messages []map[string]any, modelKey, accessToken, user
 		"query": query,
 		"user_input": map[string]any{
 			"id":       traeRandHex(12),
-			"messages": []map[string]any{{"type": "text", "text_content": prompt}},
+			"messages": userInputMsgs,
 			"query":    query,
 		},
 		"history_id_list": []any{}, "missing_history": nil,
-		"available_tool_list": []any{}, "mcp_tool_list": []any{}, "mcp_tool_name": []any{},
+		// mcp_tool_name 必须是 map（空为 {}）；发 [] 会被网关 400：cannot unmarshal array into ... map[string][]string。
+		"available_tool_list": toolSlots, "mcp_tool_list": []any{}, "mcp_tool_name": map[string]any{},
 		"render_context": map[string]any{"variables": string(varBytes), "references": map[string]any{}},
 		"request_seq":    1, "queue_id": nil, "custom_agent_list": []any{}, "custom_subagent_info": map[string]any{},
 		"extra_config": map[string]any{

@@ -32,6 +32,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -198,6 +199,9 @@ func parseTraeCredential(raw map[string]any, edition, source string) *traeCreden
 		c.RefreshExpiresMs = traeTimeToMs(raw["refreshExpiresAt"])
 	}
 	c.UserRegion = traeRegionOfUserRegion(raw["userRegion"])
+	if c.AccountName == "" {
+		c.AccountName = traeOptionalString(raw["accountName"])
+	}
 	if acc, ok := raw["account"].(map[string]any); ok {
 		c.AccountName = traeOptionalString(acc["username"])
 		c.TenantID = traeOptionalString(acc["tenant_id"])
@@ -206,6 +210,12 @@ func parseTraeCredential(raw map[string]any, edition, source string) *traeCreden
 				c.Host = traeOptionalString(boot["apiHost"])
 			}
 		}
+	}
+	if c.ExpiresAtMs == 0 {
+		c.ExpiresAtMs = traeTimeToMs(raw["expiresAtMs"])
+	}
+	if c.RefreshExpiresMs == 0 {
+		c.RefreshExpiresMs = traeTimeToMs(raw["refreshExpiresAtMs"])
 	}
 	return c
 }
@@ -248,8 +258,8 @@ func traeStorageCandidates() []struct{ edition, path string } {
 
 const traeAuthStorageKey = "iCubeAuthInfo://icube.cloudide"
 
-// traeReadCredentials 扫描本机 Trae 桌面端登录态（storage.json 的 iCubeAuthInfo 解密），
-// 解出全部可用凭据（CN 优先）。需客户在 Trae 桌面客户端登录过。
+// traeReadCredentials 扫描本机 Trae 桌面客户端登录态（各 edition 的 storage.json，
+// iCubeAuthInfo 解密）；解出全部可用凭据（CN 优先）。不依赖任何其它软件（如 DSH 插件）。
 func traeReadCredentials() []*traeCredential {
 	var out []*traeCredential
 	seen := map[string]bool{}
@@ -292,6 +302,15 @@ func traeReadCredentials() []*traeCredential {
 		ri, rj := traeRegionRank(out[i]), traeRegionRank(out[j])
 		return ri < rj
 	})
+	// 未过期优先、到期更晚优先（本机多份安装/旧凭据里先用最可能有效的那个）。
+	nowMs := time.Now().UnixMilli()
+	sort.SliceStable(out, func(i, j int) bool {
+		vi, vj := out[i].ExpiresAtMs > nowMs, out[j].ExpiresAtMs > nowMs
+		if vi != vj {
+			return vi
+		}
+		return out[i].ExpiresAtMs > out[j].ExpiresAtMs
+	})
 	return out
 }
 
@@ -322,6 +341,9 @@ type traeIdentity struct {
 	AppVersion   string
 	BuildVersion string
 	Platform     string
+	// 设备中心条目里的 RSA keypair（刷新 token 时用于 DeviceProof 签名；没有也不影响普通聊天）。
+	DeviceKeyPrivatePEM string
+	DeviceKeyPublicPEM  string
 }
 
 func traeReadIdentity(storagePath string) traeIdentity {
@@ -335,17 +357,70 @@ func traeReadIdentity(storagePath string) traeIdentity {
 		return id
 	}
 	appRoot := filepath.Dir(filepath.Dir(filepath.Dir(storagePath)))
+	// 照 DSH trae：telemetry.machineId 优先，storage.json 旁的 machineid 文件兜底。
 	machineID := ""
-	if b, err := os.ReadFile(filepath.Join(appRoot, "machineid")); err == nil {
-		machineID = strings.TrimSpace(string(b))
+	if s := traeOptionalString(storage["telemetry.machineId"]); s != "" {
+		machineID = s
 	}
 	if machineID == "" {
-		machineID = traeOptionalString(storage["telemetry.machineId"])
+		if b, err := os.ReadFile(filepath.Join(appRoot, "machineid")); err == nil {
+			machineID = strings.TrimSpace(string(b))
+		}
 	}
 	id.MachineID = machineID
-	if machineID != "" {
+	// 设备 ID 同样照 DSH trae：优先 device-center 条目（iCubeAuthInfo://icube-dc:<id>，
+	// 有且仅有一个纯数字后缀时用它），其次 telemetry.devDeviceId，最后 sha256(machineId)[:32]。
+	const dcPrefix = "iCubeAuthInfo://icube-dc:"
+	var dcAll, dcNumeric []string
+	for k := range storage {
+		if strings.HasPrefix(k, dcPrefix) {
+			suffix := strings.TrimPrefix(k, dcPrefix)
+			if suffix == "" {
+				continue
+			}
+			dcAll = append(dcAll, suffix)
+			num := true
+			for _, r := range suffix {
+				if r < '0' || r > '9' {
+					num = false
+					break
+				}
+			}
+			if num {
+				dcNumeric = append(dcNumeric, suffix)
+			}
+		}
+	}
+	dcKeyChosen := ""
+	switch {
+	case len(dcNumeric) == 1:
+		id.DeviceID = dcNumeric[0]
+		dcKeyChosen = dcPrefix + dcNumeric[0]
+	case len(dcAll) == 1:
+		id.DeviceID = dcAll[0]
+		dcKeyChosen = dcPrefix + dcAll[0]
+	}
+	if id.DeviceID == "" {
+		id.DeviceID = traeOptionalString(storage["telemetry.devDeviceId"])
+	}
+	if id.DeviceID == "" && machineID != "" {
 		sum := sha256.Sum256([]byte(machineID))
 		id.DeviceID = fmt.Sprintf("%x", sum)[:32]
+	}
+	if dcKeyChosen != "" {
+		if rawKey, ok := storage[dcKeyChosen].(string); ok && strings.TrimSpace(rawKey) != "" {
+			plainKey := strings.TrimSpace(rawKey)
+			if !strings.HasPrefix(plainKey, "{") {
+				if dec, derr := traeDecryptStorageValue(plainKey); derr == nil {
+					plainKey = dec
+				}
+			}
+			var pair map[string]any
+			if json.Unmarshal([]byte(plainKey), &pair) == nil {
+				id.DeviceKeyPrivatePEM = traeOptionalString(pair["privateKeyPEM"])
+				id.DeviceKeyPublicPEM = traeOptionalString(pair["publicKeyPEM"])
+			}
+		}
 	}
 	id.BuildVersion = traeOptionalString(storage["iCubeLastVersion"])
 	// appVersion 从安装目录 product.json（可选，读不到用 buildVersion 兜底）
@@ -378,10 +453,18 @@ type Trae struct {
 	poolMu sync.Mutex
 	pool   map[int]traePoolEntry // 按账号下标的失败冷却（账号池换号用）
 
+	// 凭据池文件读写锁 + token 刷新单飞锁（并发请求不能同时刷新同一个账号）。
+	storeMu   sync.Mutex
+	refreshMu sync.Mutex
+
 	settingsMu       sync.Mutex
 	settings         traeBridgeSettings
 	settingsLoaded   bool
 	imageModelIDsSet bool
+
+	// 模型目录里各模型的上游 multimodal 标记（供 /v1/models 与聊天前的媒体能力判定）。
+	mediaMu         sync.RWMutex
+	mediaMultimodal map[string]bool
 }
 
 // traePoolEntry 单个账号的失败冷却状态。
@@ -448,16 +531,39 @@ func (t *Trae) set(ok bool, errMsg string) {
 
 // AutoCapture 读本机 Trae 登录态（只读，不打上游）。
 func (t *Trae) AutoCapture(ctx context.Context) (bool, string) {
-	creds := traeReadCredentials()
+	// 与 token 刷新串行，避免「重新读取登录态」合并出的旧 token 覆盖刚刚刷新好的新 token。
+	t.refreshMu.Lock()
+	defer t.refreshMu.Unlock()
+	desktop := traeReadCredentials()
+	owned := t.loadOwnPool()
+	creds := traeMergeCredentialLists(desktop, owned)
 	if len(creds) == 0 {
 		msg := "没找到可用的 Trae 登录态：请打开 Trae 国内版客户端登录一次"
 		t.set(false, msg)
 		return false, msg
 	}
-	ident := traeReadIdentity(creds[0].SourcePath)
+	// 身份指纹（machineid / 设备中心 id / 设备私钥）从桌面客户端 storage.json 读。
+	identSrc := ""
+	for _, cand := range traeStorageCandidates() {
+		if _, err := os.Stat(cand.path); err == nil {
+			identSrc = cand.path
+			break
+		}
+	}
+	if identSrc == "" {
+		identSrc = creds[0].SourcePath
+		for _, c := range creds {
+			if strings.HasSuffix(strings.ToLower(c.SourcePath), "storage.json") {
+				identSrc = c.SourcePath
+				break
+			}
+		}
+	}
+	ident := traeReadIdentity(identSrc)
 	t.mu.Lock()
 	t.creds, t.ident, t.pickIdx = creds, ident, 0
 	t.mu.Unlock()
+	t.saveOwnPool(creds)
 	t.set(true, "")
 	return true, fmt.Sprintf("已读取 Trae 登录态（%d 个账号）", len(creds))
 }
@@ -476,7 +582,8 @@ func (t *Trae) activeCred() *traeCredential {
 	if len(t.creds) == 0 {
 		return nil
 	}
-	return t.creds[t.pickIdx%len(t.creds)]
+	cp := *t.creds[t.pickIdx%len(t.creds)]
+	return &cp
 }
 
 func (t *Trae) ListAccounts() []map[string]any {
@@ -507,6 +614,13 @@ func traeMax(a, b int) int {
 }
 
 // ---- 请求头（照插件 buildTraeHeaders / identityHeaders / remoteDressing） ----
+
+func traeDeviceCPU() string {
+	if strings.Contains(strings.ToLower(os.Getenv("PROCESSOR_IDENTIFIER")), "amd") {
+		return "AMD"
+	}
+	return "Intel"
+}
 
 func traeIdentityHeaders(id traeIdentity) map[string]string {
 	h := map[string]string{
@@ -596,6 +710,11 @@ func traeAgentV3Headers(c *traeCredential, id traeIdentity, pin, requestedAt str
 		"X-Bridge-Transport":   "aha",
 		"X-Agent-Host-Type":    "0",
 		"X-Lgw-Req-Sdk-Type":   "3",
+		"X-Helios":             "1",
+		"X-Medusa":             "1",
+		"x-device-cpu":         traeDeviceCPU(),
+		"x-device-brand":       url.PathEscape("All Series"),
+		"x-os-version":         url.PathEscape("Windows 11 Pro"),
 		"X-Request-Pin":        pin,
 		"X-Requested-At":       requestedAt,
 		"X-Requested-At-Ms":    strconv.FormatInt(time.Now().UnixMilli(), 10),
@@ -611,6 +730,7 @@ func traeApplyHeaders(req *http.Request, h map[string]string) {
 
 // Models 拉 remote 目录（只读），合并各 function 的 config_info_list。
 func (t *Trae) Models(ctx context.Context) ([]Model, error) {
+	t.refreshActiveIfNeeded(ctx)
 	c := t.activeCred()
 	if c == nil {
 		return nil, nil
@@ -654,7 +774,9 @@ func (t *Trae) Models(ctx context.Context) ([]Model, error) {
 		}
 		for _, entry := range doc.Data.List {
 			for _, m := range TraeParseCatalog(entry.Models, fn) {
-				if _, ok := merged[m.ID]; !ok {
+				if prev, ok := merged[m.ID]; ok {
+					m = traeMergeCatalogRows(prev, m)
+				} else {
 					order = append(order, m.ID)
 				}
 				merged[m.ID] = m
@@ -669,6 +791,12 @@ func (t *Trae) Models(ctx context.Context) ([]Model, error) {
 	}
 	now := time.Now()
 	out := make([]Model, 0, len(order))
+	t.mediaMu.Lock()
+	t.mediaMultimodal = make(map[string]bool, len(merged))
+	for id, m := range merged {
+		t.mediaMultimodal[id] = m.Multimodal
+	}
+	t.mediaMu.Unlock()
 	enabledSet := t.enabledModelIDSet()
 	for _, id := range order {
 		m := merged[id]
@@ -797,7 +925,7 @@ func (t *Trae) markPoolSuccess(idx int) {
 	delete(t.pool, idx)
 }
 
-// Chat 走 agent-v3，账号池失败换号（账号级失败最多换 3 个；请求级错误不换号）。
+// Chat 优先 agent-v5（回退 agent-v3），账号池失败换号（账号级失败最多换 6 个；请求级错误不换号）。
 func (t *Trae) Chat(ctx context.Context, req ChatRequest) ([]byte, error) {
 	t.mu.RLock()
 	ident := t.ident
@@ -811,15 +939,28 @@ func (t *Trae) Chat(ctx context.Context, req ChatRequest) ([]byte, error) {
 		return nil, fmt.Errorf("Trae 缺少设备指纹（machineid），无法构造请求")
 	}
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
+	// 全部账号都失败时，优先保留「限流/额度/服务端」这类有信息量的错误，
+	// 避免被最后一个无效凭据的 401 盖住（账号池里常见过期/被吊销的旧号）。
+	var informativeErr error
+	limit := n
+	if limit > 6 {
+		limit = 6
+	}
+	for attempt := 0; attempt < limit; attempt++ {
 		idx := t.usableCredIdx(start + attempt)
 		if idx < 0 {
 			break
 		}
-		t.mu.RLock()
-		c := t.creds[idx]
-		t.mu.RUnlock()
+		c := t.ensureCredentialFresh(ctx, idx)
 		out, kind, err := t.chatOnce(ctx, c, ident, req)
+		if err != nil && kind == "auth" {
+			// token 被吊销/服务端提前判过期时，刷新一次再试同一账号（不换号）。
+			if rerr := t.refreshCredentialSeen(ctx, idx, c.AccessToken); rerr == nil {
+				if c2 := t.credAt(idx); c2 != nil {
+					out, kind, err = t.chatOnce(ctx, c2, ident, req)
+				}
+			}
+		}
 		if err == nil {
 			t.markPoolSuccess(idx)
 			t.mu.Lock()
@@ -829,10 +970,16 @@ func (t *Trae) Chat(ctx context.Context, req ChatRequest) ([]byte, error) {
 		}
 		lastErr = err
 		if kind == "auth" || kind == "credit" || kind == "rate" || kind == "server" {
+			if kind == "credit" || kind == "rate" || kind == "server" {
+				informativeErr = err
+			}
 			t.markPoolFailure(idx, kind, err.Error())
 			continue
 		}
 		return nil, err
+	}
+	if informativeErr != nil {
+		return nil, informativeErr
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("Trae 所有账号都在冷却中")
@@ -840,9 +987,22 @@ func (t *Trae) Chat(ctx context.Context, req ChatRequest) ([]byte, error) {
 	return nil, lastErr
 }
 
-// chatOnce 单账号一次 agent-v3 对话；返回 OpenAI JSON、失败类别（成功为 ""）、错误。
+// chatOnce 单账号一次对话：优先 agent-v5（Trae CN 3.4.44 官方主对话），
+// 仅当 v5 端点/模型不可用（404 / 5900000）时回退 agent-v3。
 func (t *Trae) chatOnce(ctx context.Context, c *traeCredential, ident traeIdentity, req ChatRequest) ([]byte, string, error) {
-	body := TraeBuildAgentV3Body(req.Messages, req.Model, c.AccessToken, c.UserID, ident.DeviceID, ident.AppVersion, req.ReasoningEffort, time.Now())
+	imageIDs, imgErr := t.traePrepareImages(ctx, c, ident, req.Messages)
+	if imgErr != nil {
+		return nil, "client", imgErr
+	}
+	outV5, kindV5, errV5 := t.chatV5(ctx, c, ident, req, imageIDs)
+	if errV5 == nil {
+		return outV5, "", nil
+	}
+	if kindV5 != "fallback" {
+		return nil, kindV5, errV5
+	}
+	// v5 不可用 → 回退 agent-v3（兼容旧端点/旧账号）。
+	body := TraeBuildAgentV3Body(req.Messages, req.Model, c.AccessToken, c.UserID, ident.DeviceID, ident.AppVersion, req.ReasoningEffort, time.Now(), imageIDs)
 	plain, _ := json.Marshal(body)
 	salt := make([]byte, 8)
 	nonce := make([]byte, 12)
@@ -893,6 +1053,7 @@ func (t *Trae) chatOnce(ctx context.Context, c *traeCredential, ident traeIdenti
 
 // Quota 查用量（get_session_usage，只读）。
 func (t *Trae) Quota(ctx context.Context) (map[string]any, error) {
+	t.refreshActiveIfNeeded(ctx)
 	return t.quotaWithCred(ctx, t.activeCred())
 }
 
@@ -977,7 +1138,49 @@ func (t *Trae) quotaWithCred(ctx context.Context, c *traeCredential) (map[string
 
 // Checkin 每日签到（status→claim，pay 域，带 x-device-id）。
 func (t *Trae) Checkin(ctx context.Context) (map[string]any, error) {
+	t.refreshActiveIfNeeded(ctx)
 	return t.checkinWithCred(ctx, t.activeCred())
+}
+
+// credAt 返回指定下标账号的当前指针（不存在返回 nil）。
+func (t *Trae) credAt(idx int) *traeCredential {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if idx < 0 || idx >= len(t.creds) {
+		return nil
+	}
+	cp := *t.creds[idx]
+	return &cp
+}
+
+// SetActiveAccount 手动切换 Trae 当前活跃账号（accountID 形如 trae-0，也接受 userId/账号名）。
+func (t *Trae) SetActiveAccount(accountID string) error {
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" {
+		return fmt.Errorf("账号 id 不能为空")
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	idx := -1
+	if strings.HasPrefix(accountID, "trae-") {
+		if n, err := strconv.Atoi(strings.TrimPrefix(accountID, "trae-")); err == nil {
+			idx = n
+		}
+	}
+	if idx < 0 || idx >= len(t.creds) {
+		idx = -1
+		for i, c := range t.creds {
+			if c != nil && (c.UserID == accountID || c.AccountName == accountID) {
+				idx = i
+				break
+			}
+		}
+	}
+	if idx < 0 || idx >= len(t.creds) {
+		return fmt.Errorf("没有 Trae 账号 %s", accountID)
+	}
+	t.pickIdx = idx
+	return nil
 }
 
 func (t *Trae) checkinWithCred(ctx context.Context, c *traeCredential) (map[string]any, error) {
@@ -1047,9 +1250,11 @@ func (t *Trae) credByAccountID(accountID string) *traeCredential {
 	}
 	var idx int
 	if _, err := fmt.Sscanf(accountID, "trae-%d", &idx); err == nil && idx >= 0 && idx < len(t.creds) {
-		return t.creds[idx]
+		cp := *t.creds[idx]
+		return &cp
 	}
-	return t.creds[t.pickIdx%len(t.creds)]
+	cp := *t.creds[t.pickIdx%len(t.creds)]
+	return &cp
 }
 
 // ---- 生图（照 image-tool.ts：tool_text_to_image → get_resource_url → 下载） ----
