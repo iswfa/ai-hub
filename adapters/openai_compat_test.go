@@ -99,3 +99,80 @@ func TestOpenAICompatSanitizeID(t *testing.T) {
 		t.Fatal("bad scheme should fail")
 	}
 }
+
+func TestOpenAICompatMaxTokensFallback(t *testing.T) {
+	var calls []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		calls = append(calls, body)
+		if _, ok := body["max_tokens"]; ok {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":{"message":"Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead."}}`)
+			return
+		}
+		if _, ok := body["temperature"]; ok {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":{"message":"Unsupported parameter: temperature"}}`)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": "ok", "choices": []map[string]any{{"message": map[string]any{"content": "OK"}}}})
+	}))
+	defer srv.Close()
+	temp := 0.0
+	maxTok := 8
+	o := NewOpenAICompat(OpenAICompatSource{ID: "openai-new", Label: "New", BaseURL: srv.URL, APIKey: "sk-x"})
+	out, err := o.Chat(context.Background(), ChatRequest{
+		Model: "gpt-new", Messages: []map[string]any{{"role": "user", "content": "hi"}},
+		MaxTokens: &maxTok, Temperature: &temp,
+	})
+	if err != nil || !strings.Contains(string(out), "OK") {
+		t.Fatalf("fallback failed: %v %s", err, out)
+	}
+	if len(calls) != 3 {
+		t.Fatalf("expected 3 calls (max_tokens, max_completion_tokens, no temperature), got %d", len(calls))
+	}
+	if _, ok := calls[0]["max_tokens"]; !ok {
+		t.Fatalf("first call should use max_tokens: %v", calls[0])
+	}
+	if calls[1]["max_completion_tokens"] != float64(8) || calls[1]["max_tokens"] != nil {
+		t.Fatalf("second call should switch field: %v", calls[1])
+	}
+	if _, ok := calls[2]["temperature"]; ok {
+		t.Fatalf("third call should drop temperature: %v", calls[2])
+	}
+	// 缓存生效：第二次请求直接发 max_completion_tokens
+	calls = nil
+	if _, err := o.Chat(context.Background(), ChatRequest{
+		Model: "gpt-new", Messages: []map[string]any{{"role": "user", "content": "hi"}}, MaxTokens: &maxTok,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 1 || calls[0]["max_completion_tokens"] != float64(8) {
+		t.Fatalf("cached field not used: %v", calls)
+	}
+}
+
+func TestOpenAICompatLegacyGatewayNoRegression(t *testing.T) {
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if _, ok := body["max_tokens"]; !ok {
+			t.Errorf("legacy gateway expects max_tokens: %v", body)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": "ok", "choices": []map[string]any{{"message": map[string]any{"content": "OK"}}}})
+	}))
+	defer srv.Close()
+	maxTok := 16
+	o := NewOpenAICompat(OpenAICompatSource{ID: "openai-old", Label: "Old", BaseURL: srv.URL, APIKey: "sk-x"})
+	if _, err := o.Chat(context.Background(), ChatRequest{
+		Model: "deepseek-chat", Messages: []map[string]any{{"role": "user", "content": "hi"}}, MaxTokens: &maxTok,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("legacy gateway should succeed in 1 call, got %d", calls)
+	}
+}

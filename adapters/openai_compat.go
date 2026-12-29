@@ -73,17 +73,18 @@ type openaiCompatCool struct {
 }
 
 type OpenAICompat struct {
-	mu       sync.RWMutex
-	src      OpenAICompatSource
-	client   *http.Client
-	cool     map[string]openaiCompatCool // key = 桥 id
-	models   []Model
-	modelsAt time.Time
+	mu          sync.RWMutex
+	src         OpenAICompatSource
+	client      *http.Client
+	cool        map[string]openaiCompatCool // key = 桥 id
+	models      []Model
+	modelsAt    time.Time
+	tokenFields map[string]string // key = baseUrl|model -> "max_tokens" | "max_completion_tokens"
 }
 
 func NewOpenAICompat(src OpenAICompatSource) *OpenAICompat {
 	src.BaseURL = strings.TrimRight(strings.TrimSpace(src.BaseURL), "/")
-	return &OpenAICompat{src: src, client: &http.Client{Timeout: 120 * time.Second}}
+	return &OpenAICompat{src: src, client: &http.Client{Timeout: 120 * time.Second}, tokenFields: map[string]string{}}
 }
 
 func (o *OpenAICompat) Info() Info {
@@ -237,23 +238,64 @@ func (o *OpenAICompat) Models(ctx context.Context) ([]Model, error) {
 	return append([]Model(nil), out...), nil
 }
 
+func openaiErrMessage(raw []byte) string {
+	var j map[string]any
+	if json.Unmarshal(raw, &j) != nil {
+		return string(raw)
+	}
+	if e, ok := j["error"].(map[string]any); ok {
+		if s, ok := e["message"].(string); ok && s != "" {
+			return s
+		}
+	}
+	if s, ok := j["message"].(string); ok {
+		return s
+	}
+	return string(raw)
+}
+
+func openaiWantsCompletionTokens(status int, raw []byte) bool {
+	if status != 400 {
+		return false
+	}
+	m := openaiErrMessage(raw)
+	return strings.Contains(strings.ToLower(m), "max_tokens") && strings.Contains(m, "max_completion_tokens")
+}
+
+func openaiRejectsTemperature(status int, raw []byte) bool {
+	if status != 400 {
+		return false
+	}
+	m := strings.ToLower(openaiErrMessage(raw))
+	return strings.Contains(m, "temperature") && (strings.Contains(m, "unsupported") || strings.Contains(m, "does not support") || strings.Contains(m, "only the default"))
+}
+
+// Chat 转发 OpenAI 协议对话，并兼容不同网关的参数差异：
+// 默认发 max_tokens；只有上游 400 明确提示改用 max_completion_tokens 时才换字段重发一次，
+// 并按 baseUrl|model 记住结果（避免每次都撞 400，也不破坏 DeepSeek/Kimi/Ollama 等旧网关）。
+// 同样兼容拒绝 temperature 的新模型（去掉后重发一次）。
 func (o *OpenAICompat) Chat(ctx context.Context, req ChatRequest) ([]byte, error) {
 	o.mu.RLock()
 	src := o.src
+	fieldKey := src.BaseURL + "|" + req.Model
+	field := o.tokenFields[fieldKey]
 	o.mu.RUnlock()
-	body := map[string]any{
-		"model":    req.Model,
-		"messages": req.Messages,
-		"stream":   false,
+	if field == "" {
+		field = "max_tokens"
 	}
-	if req.Temperature != nil {
+	body := map[string]any{
+		"model": req.Model, "messages": req.Messages, "stream": false,
+	}
+	hasMax := req.MaxTokens != nil
+	hasTemp := req.Temperature != nil
+	if hasTemp {
 		body["temperature"] = *req.Temperature
 	}
 	if req.TopP != nil {
 		body["top_p"] = *req.TopP
 	}
-	if req.MaxTokens != nil {
-		body["max_tokens"] = *req.MaxTokens
+	if hasMax {
+		body[field] = *req.MaxTokens
 	}
 	if len(req.Tools) > 0 {
 		body["tools"] = req.Tools
@@ -264,20 +306,49 @@ func (o *OpenAICompat) Chat(ctx context.Context, req ChatRequest) ([]byte, error
 	if req.ReasoningEffort != "" {
 		body["reasoning_effort"] = req.ReasoningEffort
 	}
-	httpReq, err := o.authedReq(ctx, http.MethodPost, "/chat/completions", body)
-	if err != nil {
-		return nil, err
+	sendOnce := func() (int, []byte, http.Header, error) {
+		httpReq, err := o.authedReq(ctx, http.MethodPost, "/chat/completions", body)
+		if err != nil {
+			return 0, nil, nil, err
+		}
+		resp, err := o.client.Do(httpReq)
+		if err != nil {
+			return 0, nil, nil, err
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+		return resp.StatusCode, raw, resp.Header, nil
 	}
-	resp, err := o.client.Do(httpReq)
+	status, raw, header, err := sendOnce()
 	if err != nil {
 		o.noteCooldown(src.ID, 60*time.Second, "HTTP_502", "retry-after-or-local")
 		return nil, fmt.Errorf("OpenAI 源对话请求失败：%w", err)
 	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
-	if resp.StatusCode >= 400 {
-		msg := truncate(redactKey(strings.TrimSpace(string(raw)), src.APIKey), 300)
-		code := fmt.Sprintf("HTTP_%d", resp.StatusCode)
+	if status >= 400 && hasMax && field == "max_tokens" && openaiWantsCompletionTokens(status, raw) {
+		field = "max_completion_tokens"
+		o.mu.Lock()
+		o.tokenFields[fieldKey] = field
+		o.mu.Unlock()
+		delete(body, "max_tokens")
+		body[field] = *req.MaxTokens
+		status, raw, header, err = sendOnce()
+		if err != nil {
+			o.noteCooldown(src.ID, 60*time.Second, "HTTP_502", "retry-after-or-local")
+			return nil, fmt.Errorf("OpenAI 源对话请求失败：%w", err)
+		}
+	}
+	if status >= 400 && hasTemp && openaiRejectsTemperature(status, raw) {
+		hasTemp = false
+		delete(body, "temperature")
+		status, raw, header, err = sendOnce()
+		if err != nil {
+			o.noteCooldown(src.ID, 60*time.Second, "HTTP_502", "retry-after-or-local")
+			return nil, fmt.Errorf("OpenAI 源对话请求失败：%w", err)
+		}
+	}
+	if status >= 400 {
+		msg := truncate(redactKey(strings.TrimSpace(openaiErrMessage(raw)), src.APIKey), 300)
+		code := fmt.Sprintf("HTTP_%d", status)
 		var j map[string]any
 		if json.Unmarshal(raw, &j) == nil {
 			if e, ok := j["error"].(map[string]any); ok {
@@ -289,27 +360,26 @@ func (o *OpenAICompat) Chat(ctx context.Context, req ChatRequest) ([]byte, error
 		var dur time.Duration
 		source := "local-backoff"
 		switch {
-		case resp.StatusCode == 429:
+		case status == 429:
 			dur = 60 * time.Second
-			if ms := retryAfterMsFromHeader(resp.Header); ms > 0 {
+			if ms := retryAfterMsFromHeader(header); ms > 0 {
 				dur = time.Duration(ms) * time.Millisecond
 				source = "retry-after"
 			}
-		case resp.StatusCode == 402:
+		case status == 402:
 			dur = 30 * time.Minute
-		case resp.StatusCode == 401 || resp.StatusCode == 403:
+		case status == 401 || status == 403:
 			dur = 30 * time.Minute
-		case resp.StatusCode >= 500:
+		case status >= 500:
 			dur = time.Minute
 			source = "retry-after-or-local"
 		}
 		if dur > 0 {
 			o.noteCooldown(src.ID, dur, code, source)
 		}
-		return nil, fmt.Errorf("OpenAI 源 HTTP %d（%s）：%s", resp.StatusCode, code, msg)
+		return nil, fmt.Errorf("OpenAI 源 HTTP %d（%s）：%s", status, code, msg)
 	}
 	o.clearCooldown(src.ID)
-	// 补上对外 model id，保持与其他桥一致
 	var obj map[string]json.RawMessage
 	if json.Unmarshal(raw, &obj) == nil && obj != nil {
 		if mb, err := json.Marshal(req.Model); err == nil {
