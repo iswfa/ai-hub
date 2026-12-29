@@ -24,7 +24,7 @@
 **它不是成品软件**：不带安装包、不带业务 UI。它是个组件——任何宿主（WaLingo、Go+WebView2 应用）
 拉起它，自己画界面，调它的 HTTP 接口即可。
 
-## 最近更新（2026-12-29）
+## 最近更新（2026-12-30）
 
 - **媒体输入统一接口（宿主接入标准，`E:\walingo\docs\Hub媒体接口统一要求.md` 的 hub 侧实现）**：
   宿主仍用 OpenAI 多模态 messages（`image_url` / `file`，可出现在任意消息），hub 统一收集、校验、
@@ -76,6 +76,8 @@
     上游 429 的 `Retry-After` 会转成该桥的冷却并按统一错误头/字段透出。
 - 媒体接口实现文件：`adapters/media.go`（能力/回执/错误类型）、`adapters/media_caps.go`（各桥能力）、
   `core/media.go`（收集/裁剪/文本兜底）、`core/media_errors.go`、`api/media.go`（错误/回执/日志）。
+## 最近更新（2026-12-29）
+
 - **WorkBuddy 自定义安装路径自动发现**（`adapters/workbuddy_findexe.go` +
   `adapters/workbuddy_discover_windows.go`）：原来只查 `LOCALAPPDATA`/`ProgramFiles(x86)` 下的
   标准根目录，装在 `C:\wk\WorkBuddy` 这类自定义位置时找不到 exe。现在 `wbFindExe` 按以下顺序发现：
