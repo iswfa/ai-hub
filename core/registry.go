@@ -632,6 +632,9 @@ func (r *Registry) Models(ctx context.Context) []map[string]any {
 			caps := list[i].MediaCapabilities(m.Raw)
 			entry["media"] = caps
 			entry["inputModalities"] = adapters.MediaInputModalities(caps)
+			if m.CapabilitySource != "" {
+				entry["capabilitySource"] = m.CapabilitySource
+			}
 			out = append(out, entry)
 		}
 	}

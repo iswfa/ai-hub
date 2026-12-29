@@ -34,9 +34,11 @@ type OpenAICompatSource struct {
 }
 
 type OpenAICompatCapabilities struct {
-	InputModalities []string       `json:"inputModalities,omitempty"`
-	Media           map[string]any `json:"media,omitempty"`
-	ContextWindow   int            `json:"contextWindow,omitempty"`
+	InputModalities      []string       `json:"inputModalities,omitempty"`
+	Media                map[string]any `json:"media,omitempty"`
+	ContextWindow        int            `json:"contextWindow,omitempty"`
+	ContextBudget        int            `json:"contextBudget,omitempty"`
+	ContextBudgetOptions []int          `json:"contextBudgetOptions,omitempty"`
 }
 
 func (s *OpenAICompatSource) IsEnabled() bool {
@@ -132,7 +134,8 @@ type OpenAICompat struct {
 	cool        map[string]openaiCompatCool // key = 桥 id
 	models      []Model
 	modelsAt    time.Time
-	tokenFields map[string]string // key = baseUrl|model -> "max_tokens" | "max_completion_tokens"
+	modelMeta   map[string]OpenAICompatModelMeta // 上游 /models 真实声明
+	tokenFields map[string]string                // key = baseUrl|model -> "max_tokens" | "max_completion_tokens"
 }
 
 func NewOpenAICompat(src OpenAICompatSource) *OpenAICompat {
@@ -216,8 +219,21 @@ func (o *OpenAICompat) Login(ctx context.Context) (map[string]any, error) {
 
 func (o *OpenAICompat) MediaCapabilities(model string) MediaCapabilities {
 	o.mu.RLock()
-	defer o.mu.RUnlock()
-	if !o.src.SupportsImageModel(model) {
+	meta, hasMeta := o.modelMeta[model]
+	src := o.src
+	o.mu.RUnlock()
+	allowed := false
+	if hasMeta && len(meta.InputModalities) > 0 {
+		for _, m := range meta.InputModalities {
+			if strings.EqualFold(m, "image") {
+				allowed = true
+				break
+			}
+		}
+	} else {
+		allowed = src.SupportsImageModel(model)
+	}
+	if !allowed {
 		return MediaCapabilities{}
 	}
 	return MediaCapabilities{
@@ -258,9 +274,22 @@ func (o *OpenAICompat) Models(ctx context.Context) ([]Model, error) {
 	if time.Since(cachedAt) < 5*time.Minute && len(cached) > 0 {
 		return append([]Model(nil), cached...), nil
 	}
+	/* 真实能力来自上游 /models（DeepSeek 等会返回 context_window / input_modalities）；
+	   静态 models 只决定"用哪几个模型"，不代替上游声明的能力，更不硬编码窗口大小。 */
+	metas, metaErr := FetchOpenAIModelMeta(ctx, src.BaseURL, src.APIKey)
+	metaByID := map[string]OpenAICompatModelMeta{}
+	for _, m := range metas {
+		metaByID[m.ID] = m
+	}
 	var names []string
 	if len(src.Models) > 0 {
 		names = append([]string(nil), src.Models...)
+	} else if metaErr == nil {
+		for _, m := range metas {
+			if id := strings.TrimSpace(m.ID); id != "" {
+				names = append(names, id)
+			}
+		}
 	} else {
 		req, err := o.authedReq(ctx, http.MethodGet, "/models", nil)
 		if err != nil {
@@ -290,6 +319,7 @@ func (o *OpenAICompat) Models(ctx context.Context) ([]Model, error) {
 		}
 	}
 	seen := map[string]bool{}
+	newMeta := map[string]OpenAICompatModelMeta{}
 	out := make([]Model, 0, len(names))
 	for _, raw := range names {
 		raw = strings.TrimSpace(raw)
@@ -297,20 +327,70 @@ func (o *OpenAICompat) Models(ctx context.Context) ([]Model, error) {
 			continue
 		}
 		seen[raw] = true
-		caps := o.MediaCapabilities(raw)
+		meta, hasMeta := metaByID[raw]
+		if hasMeta {
+			newMeta[raw] = meta
+		}
 		var modalities []string
-		if caps.SupportsImages {
-			modalities = []string{"text", "image"}
+		if hasMeta && len(meta.InputModalities) > 0 {
+			modalities = append([]string(nil), meta.InputModalities...)
+		} else {
+			caps := o.MediaCapabilities(raw)
+			if caps.SupportsImages {
+				modalities = []string{"text", "image"}
+			}
+		}
+		label := raw
+		if hasMeta && meta.Name != "" {
+			label = meta.Name
+		}
+		ctxWin := capWindowOf(src)
+		if hasMeta && meta.ContextWindow > 0 {
+			ctxWin = meta.ContextWindow
+		}
+		capSrc := "unknown"
+		if hasMeta && meta.CapabilitySource != "" {
+			capSrc = meta.CapabilitySource
+		} else if !hasMeta && (src.SupportsImages || (src.Capabilities != nil && len(src.Capabilities.InputModalities) > 0)) {
+			capSrc = "manual"
 		}
 		out = append(out, Model{
 			ID: src.ID + "/" + raw, Raw: raw, Bridge: src.ID,
-			Label: raw, InputModalities: modalities,
+			Label: label, InputModalities: modalities,
+			ContextWindow:        ctxWin,
+			ContextBudget:        capBudgetOf(src),
+			ContextBudgetOptions: capBudgetOptionsOf(src),
+			CapabilitySource:     capSrc,
 		})
 	}
 	o.mu.Lock()
 	o.models, o.modelsAt = out, time.Now()
+	if len(newMeta) > 0 {
+		o.modelMeta = newMeta
+	}
 	o.mu.Unlock()
 	return append([]Model(nil), out...), nil
+}
+
+// FetchOpenAIModelMeta 见 openai_compat_meta.go：通用解析任意 OpenAI 兼容上游的 /models。
+
+func capWindowOf(s OpenAICompatSource) int {
+	if s.Capabilities == nil {
+		return 0
+	}
+	return s.Capabilities.ContextWindow
+}
+func capBudgetOf(s OpenAICompatSource) int {
+	if s.Capabilities == nil {
+		return 0
+	}
+	return s.Capabilities.ContextBudget
+}
+func capBudgetOptionsOf(s OpenAICompatSource) []int {
+	if s.Capabilities == nil {
+		return nil
+	}
+	return s.Capabilities.ContextBudgetOptions
 }
 
 func openaiErrMessage(raw []byte) string {

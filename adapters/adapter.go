@@ -60,6 +60,8 @@ type Model struct {
 	Reasoning *ModelReasoning `json:"-"`
 	// InputModalities 是模型声明的输入模态（"text"/"image"）；上游有就带。
 	InputModalities []string `json:"-"`
+	// CapabilitySource 说明能力来源：upstream=/models 声明，catalog=公开模型家族识图表，manual=宿主手动声明，unknown=未知。
+	CapabilitySource string `json:"-"`
 }
 
 // ModelReasoning 描述模型支持的思考档位（对齐 DSH workbuddy 的 reasoning）。

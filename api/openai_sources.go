@@ -86,6 +86,9 @@ func openaiSourcePublic(s adapters.OpenAICompatSource) map[string]any {
 		"models": s.Models, "supportsImages": s.SupportsImages,
 		"imageModels": s.ImageModels, "hasApiKey": s.APIKey != "", "hasKey": s.APIKey != "",
 	}
+	if s.Capabilities != nil {
+		out["capabilities"] = s.Capabilities
+	}
 	if s.Vendor != "" {
 		out["vendor"] = s.Vendor
 	}

@@ -173,6 +173,8 @@ func registerSourceRoutes(mux *http.ServeMux, reg *core.Registry, mgr *openaiSou
 			writeJSON(w, 400, map[string]any{"ok": false, "error": "请求不是合法 JSON"})
 			return
 		}
+		var raw map[string]json.RawMessage
+		_ = json.Unmarshal(body, &raw)
 		cur := list[idx]
 		if patch.Label != "" {
 			cur.Label = patch.Label
@@ -203,8 +205,17 @@ func registerSourceRoutes(mux *http.ServeMux, reg *core.Registry, mgr *openaiSou
 		if patch.Capabilities != nil {
 			cur.Capabilities = patch.Capabilities
 		}
+		if v, ok := raw["capabilities"]; ok && string(v) == "null" {
+			cur.Capabilities = nil
+		}
 		if patch.SupportsImages {
 			cur.SupportsImages = true
+		}
+		if v, ok := raw["supportsImages"]; ok {
+			var bv bool
+			if json.Unmarshal(v, &bv) == nil {
+				cur.SupportsImages = bv
+			}
 		}
 		if len(patch.ImageModels) > 0 {
 			cur.ImageModels = patch.ImageModels
@@ -281,6 +292,79 @@ func registerSourceRoutes(mux *http.ServeMux, reg *core.Registry, mgr *openaiSou
 			return
 		}
 		writeJSON(w, 200, map[string]any{"ok": true, "models": len(ms), "testedModel": model, "message": msg + "，对话可用"})
+	})
+
+	// POST /api/sources/discover：按 BaseURL+Key 拉取上游真实模型清单与能力（不落盘、不回显密钥）
+	mux.HandleFunc("POST /api/sources/discover", func(w http.ResponseWriter, r *http.Request) {
+		const maxBody = 1 << 20
+		body, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
+		if err != nil || len(body) > maxBody {
+			writeJSON(w, 400, map[string]any{"ok": false, "error": "请求体过大或读取失败"})
+			return
+		}
+		var p struct {
+			BaseURL string `json:"baseUrl"`
+			APIKey  string `json:"apiKey"`
+		}
+		if json.Unmarshal(body, &p) != nil {
+			writeJSON(w, 400, map[string]any{"ok": false, "error": "请求不是合法 JSON"})
+			return
+		}
+		base := strings.TrimRight(strings.TrimSpace(p.BaseURL), "/")
+		u, perr := url.Parse(base)
+		if perr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			writeJSON(w, 400, map[string]any{"ok": false, "error": "baseUrl 必须是 http(s) 地址"})
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+		defer cancel()
+		metas, derr := adapters.FetchOpenAIModelMeta(ctx, base, strings.TrimSpace(p.APIKey))
+		if derr != nil {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": redactForSource(derr.Error(), p.APIKey)})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "models": metas})
+	})
+
+	// POST /api/sources/{id}/models：刷新该源的上游模型能力；源未设静态列表时同时写入清单
+	mux.HandleFunc("POST /api/sources/{id}/models", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		list := mgr.read()
+		idx := -1
+		for i, s := range list {
+			if s.ID == id {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			writeJSON(w, 404, map[string]any{"ok": false, "error": "没有这个 source"})
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+		defer cancel()
+		cur := list[idx]
+		metas, derr := adapters.FetchOpenAIModelMeta(ctx, cur.BaseURL, cur.APIKey)
+		if derr != nil {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": redactForSource(derr.Error(), cur.APIKey)})
+			return
+		}
+		if len(cur.Models) == 0 {
+			for _, m := range metas {
+				cur.Models = append(cur.Models, m.ID)
+			}
+			list[idx] = cur
+			_ = mgr.write(list)
+		}
+		o := adapters.NewOpenAICompat(cur)
+		reg.RegisterOrReplace(o)
+		models, merr := o.Models(ctx)
+		if merr != nil {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": merr.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "models": metas, "source": openaiSourcePublic(cur),
+			"bridges": reg.Bridges(), "resolved": models})
 	})
 }
 
