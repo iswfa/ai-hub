@@ -32,6 +32,7 @@ func Server(reg *core.Registry, scan *core.Scan, shutdown func(), dataDir string
 	reg.LoadRoutingPolicy(dataDir)
 	registerRoutingRoutes(mux, reg)
 	registerCooldownRoutes(mux, reg)
+	registerOpenAISourceRoutes(mux, reg, dataDir)
 
 	// ---- 管理面（宿主 UI 用）----
 	// /health 兼容 doubao2api 的返回面：宿主（WaLingo server.js）读 ready/accounts/warnings

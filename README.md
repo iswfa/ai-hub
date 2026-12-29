@@ -68,7 +68,12 @@
       按 userId 合并，只接受 CN 区域记录，其它区域计入 skipped；返回 `imported/skipped/total`）。
     - **目录/上下文修正**：`max_mode=true` 的 Max 档不再被后面的 `chat_v3` 行覆盖
       （`contextBudgetOptions` 恢复 dev/500K/Max）；`mcp_tool_name` 发 `{}`（原来 `[]` 会被网关 400）。
-  - OpenAI 兼容源：不属于 hub 桥，仍由宿主自管（BYOK 直连）。
+  - **OpenAI 协议 API 源也作为「桥」参与统一契约**：宿主可用 `GET/POST/DELETE /api/openai-sources`
+    配置任意 OpenAI 兼容端点（baseUrl + apiKey + 可选静态模型列表/图片能力），每个源会生成
+    `openai-<slug>` 桥，像本地桥一样参与 `enabledBridges` 白名单、排序、轮换、总/单桥闸门、
+    冷却透出与 `/v1/models`；模型 id 为 `openai-<slug>/<模型>`。配置文件
+    `<dataDir>/openai-sources.json`（0600，含 apiKey），**所有接口都不回传 apiKey**，只给 `hasApiKey`；
+    上游 429 的 `Retry-After` 会转成该桥的冷却并按统一错误头/字段透出。
 - 媒体接口实现文件：`adapters/media.go`（能力/回执/错误类型）、`adapters/media_caps.go`（各桥能力）、
   `core/media.go`（收集/裁剪/文本兜底）、`core/media_errors.go`、`api/media.go`（错误/回执/日志）。
 - **WorkBuddy 自定义安装路径自动发现**（`adapters/workbuddy_findexe.go` +
@@ -284,7 +289,7 @@ hub 的声明以「经这条桥能真正送到模型」为准，不拿上游模�
 | WorkBuddy | 目录/`imageModelIds` 判定的识图模型支持（保守声明 1 张 / 8MB） | 同上 |
 | 讯飞 Loomy | 上游 `capabilities.vision && input_modalities` 含 `image` 的 chat 模型（50 张 / 单张 10MB；http 图由 hub 转 data URL） | 文本兜底 |
 | Trae | agent-v3 资源上传；`multimodal` 或 `imageModelIds` 勾选的模型（50 张 / 单张 8MB / 单次总 20MB） | 文本兜底 |
-| OpenAI 兼容源 | 不属于 hub（宿主自管 BYOK），hub 不提供该桥 | — |
+| OpenAI 协议 API 源（`openai-*`） | 按源配置声明（默认文本；设 `supportsImages`/`imageModels` 后支持图片，20 张 / 单张 8MB） | 文本兜底 |
 
 **错误响应**（媒体相关，错误对象在 `error` 下）：
 

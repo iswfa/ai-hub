@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"strings"
 
 	"walingo-ai-hub/core"
 )
@@ -206,6 +207,12 @@ func routingCapabilities(reg *core.Registry) map[string]any {
 			"supportsAccountSwitch":       b["supportsAccountSwitch"] == true,
 			"supportsCooldown":            b["supportsCooldown"] == true,
 			"supportsAccountImportExport": id == "trae",
+			"sourceType": func() string {
+				if strings.HasPrefix(id, "openai-") {
+					return "openai-compat"
+				}
+				return "local-app"
+			}(),
 		})
 	}
 	return map[string]any{

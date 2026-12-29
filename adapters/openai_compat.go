@@ -1,0 +1,360 @@
+package adapters
+
+// 通用 OpenAI 兼容 API 源适配器：把用户自配的任意 OpenAI 协议端点（OpenAI / DeepSeek /
+// OpenRouter / 自建 vLLM 等）变成与本地桥完全同构的「桥」，参与同一套路由、启用白名单、
+// 排序、轮换、总/单桥闸门与冷却透出。对客户来说它们本质上没有区别。
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+)
+
+// OpenAICompatSource 一条用户配置的 API 源（apiKey 只在内存与 0600 配置文件里，绝不出接口）。
+type OpenAICompatSource struct {
+	ID             string   `json:"id"`                       // 桥 id，如 "openai-deepseek"
+	Label          string   `json:"label"`                    // 显示名
+	BaseURL        string   `json:"baseUrl"`                  // 如 "https://api.deepseek.com/v1"
+	APIKey         string   `json:"apiKey"`                   // Bearer token（可空，本机无鉴权端点）
+	Models         []string `json:"models,omitempty"`         // 静态模型列表；为空则拉 /models
+	SupportsImages bool     `json:"supportsImages,omitempty"` // 该源是否声明支持图片输入
+	ImageModels    []string `json:"imageModels,omitempty"`    // 可选：只有列出的模型支持图片
+}
+
+func OpenAICompatSanitizeID(raw, label string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		s = strings.ToLower(strings.TrimSpace(label))
+	}
+	var b strings.Builder
+	b.WriteString("openai-")
+	lastDash := false
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+			lastDash = false
+		} else if !lastDash && b.Len() > 7 {
+			b.WriteByte('-')
+			lastDash = true
+		}
+	}
+	out := strings.TrimRight(b.String(), "-")
+	if out == "openai" {
+		out = "openai-source"
+	}
+	return out
+}
+
+func OpenAICompatValidateSource(s OpenAICompatSource) error {
+	if strings.TrimSpace(s.BaseURL) == "" {
+		return fmt.Errorf("baseUrl 不能为空")
+	}
+	u, err := url.Parse(strings.TrimSpace(s.BaseURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("baseUrl 必须是 http(s) 地址")
+	}
+	if strings.TrimSpace(s.Label) == "" && strings.TrimSpace(s.ID) == "" {
+		return fmt.Errorf("请给 API 源起个名字（label）")
+	}
+	return nil
+}
+
+type openaiCompatCool struct {
+	until  time.Time
+	code   string
+	source string
+}
+
+type OpenAICompat struct {
+	mu       sync.RWMutex
+	src      OpenAICompatSource
+	client   *http.Client
+	cool     map[string]openaiCompatCool // key = 桥 id
+	models   []Model
+	modelsAt time.Time
+}
+
+func NewOpenAICompat(src OpenAICompatSource) *OpenAICompat {
+	src.BaseURL = strings.TrimRight(strings.TrimSpace(src.BaseURL), "/")
+	return &OpenAICompat{src: src, client: &http.Client{Timeout: 120 * time.Second}}
+}
+
+func (o *OpenAICompat) Info() Info {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	label := o.src.Label
+	if label == "" {
+		label = o.src.ID
+	}
+	return Info{ID: o.src.ID, Label: label, Hint: "OpenAI 协议 API 源（宿主自配）"}
+}
+
+func (o *OpenAICompat) Start(ctx context.Context, port int) error { return nil }
+func (o *OpenAICompat) Stop() error                               { return nil }
+
+func (o *OpenAICompat) State() State {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	return State{
+		Running: true, LoggedIn: true, Accounts: 1,
+		Message: "已就绪 · " + o.src.BaseURL,
+	}
+}
+
+func (o *OpenAICompat) ListAccounts() []map[string]any {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	label := o.src.Label
+	if label == "" {
+		label = o.src.ID
+	}
+	return []map[string]any{{
+		"id": o.src.ID + "-0", "name": label, "region": "api", "enabled": true, "active": true,
+	}}
+}
+
+func (o *OpenAICompat) AutoCapture(ctx context.Context) (bool, string) {
+	return true, "OpenAI 协议 API 源已就绪"
+}
+
+func (o *OpenAICompat) Login(ctx context.Context) (map[string]any, error) {
+	return map[string]any{"mode": "config", "message": "OpenAI 协议源由宿主通过 /api/openai-sources 配置"}, nil
+}
+
+func (o *OpenAICompat) MediaCapabilities(model string) MediaCapabilities {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	allowed := o.src.SupportsImages
+	if len(o.src.ImageModels) > 0 {
+		allowed = false
+		for _, m := range o.src.ImageModels {
+			if strings.EqualFold(m, model) {
+				allowed = true
+				break
+			}
+		}
+	}
+	if !allowed {
+		return MediaCapabilities{}
+	}
+	return MediaCapabilities{
+		SupportsImages: true, SupportsHistoryImages: true,
+		SupportsFiles: true, FileTextFallback: true,
+		MaxImages: 20, MaxImageBytes: 8 << 20,
+	}
+}
+
+func (o *OpenAICompat) authedReq(ctx context.Context, method, path string, body any) (*http.Request, error) {
+	o.mu.RLock()
+	base, key := o.src.BaseURL, o.src.APIKey
+	o.mu.RUnlock()
+	var rdr io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return nil, err
+		}
+		rdr = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, base+path, rdr)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	return req, nil
+}
+
+func (o *OpenAICompat) Models(ctx context.Context) ([]Model, error) {
+	o.mu.RLock()
+	src := o.src
+	cached, cachedAt := o.models, o.modelsAt
+	o.mu.RUnlock()
+	if time.Since(cachedAt) < 5*time.Minute && len(cached) > 0 {
+		return append([]Model(nil), cached...), nil
+	}
+	var names []string
+	if len(src.Models) > 0 {
+		names = append([]string(nil), src.Models...)
+	} else {
+		req, err := o.authedReq(ctx, http.MethodGet, "/models", nil)
+		if err != nil {
+			return nil, err
+		}
+		resp, err := o.client.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("OpenAI 源目录请求失败：%w", err)
+		}
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		resp.Body.Close()
+		if resp.StatusCode >= 400 {
+			return nil, fmt.Errorf("OpenAI 源目录 HTTP %d：%s", resp.StatusCode, truncate(redactKey(string(raw), src.APIKey), 160))
+		}
+		var doc struct {
+			Data []struct {
+				ID string `json:"id"`
+			} `json:"data"`
+		}
+		if json.Unmarshal(raw, &doc) != nil {
+			return nil, fmt.Errorf("OpenAI 源目录不是合法 JSON")
+		}
+		for _, m := range doc.Data {
+			if id := strings.TrimSpace(m.ID); id != "" {
+				names = append(names, id)
+			}
+		}
+	}
+	seen := map[string]bool{}
+	out := make([]Model, 0, len(names))
+	for _, raw := range names {
+		raw = strings.TrimSpace(raw)
+		if raw == "" || seen[raw] {
+			continue
+		}
+		seen[raw] = true
+		caps := o.MediaCapabilities(raw)
+		var modalities []string
+		if caps.SupportsImages {
+			modalities = []string{"text", "image"}
+		}
+		out = append(out, Model{
+			ID: src.ID + "/" + raw, Raw: raw, Bridge: src.ID,
+			Label: raw, InputModalities: modalities,
+		})
+	}
+	o.mu.Lock()
+	o.models, o.modelsAt = out, time.Now()
+	o.mu.Unlock()
+	return append([]Model(nil), out...), nil
+}
+
+func (o *OpenAICompat) Chat(ctx context.Context, req ChatRequest) ([]byte, error) {
+	o.mu.RLock()
+	src := o.src
+	o.mu.RUnlock()
+	body := map[string]any{
+		"model":    req.Model,
+		"messages": req.Messages,
+		"stream":   false,
+	}
+	if req.Temperature != nil {
+		body["temperature"] = *req.Temperature
+	}
+	if req.TopP != nil {
+		body["top_p"] = *req.TopP
+	}
+	if req.MaxTokens != nil {
+		body["max_tokens"] = *req.MaxTokens
+	}
+	if len(req.Tools) > 0 {
+		body["tools"] = req.Tools
+	}
+	if req.ToolChoice != nil {
+		body["tool_choice"] = req.ToolChoice
+	}
+	if req.ReasoningEffort != "" {
+		body["reasoning_effort"] = req.ReasoningEffort
+	}
+	httpReq, err := o.authedReq(ctx, http.MethodPost, "/chat/completions", body)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := o.client.Do(httpReq)
+	if err != nil {
+		o.noteCooldown(src.ID, 60*time.Second, "HTTP_502", "retry-after-or-local")
+		return nil, fmt.Errorf("OpenAI 源对话请求失败：%w", err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+	if resp.StatusCode >= 400 {
+		msg := truncate(redactKey(strings.TrimSpace(string(raw)), src.APIKey), 300)
+		code := fmt.Sprintf("HTTP_%d", resp.StatusCode)
+		var j map[string]any
+		if json.Unmarshal(raw, &j) == nil {
+			if e, ok := j["error"].(map[string]any); ok {
+				if c, ok := e["code"].(string); ok && c != "" {
+					code = c
+				}
+			}
+		}
+		var dur time.Duration
+		source := "local-backoff"
+		switch {
+		case resp.StatusCode == 429:
+			dur = 60 * time.Second
+			if ms := retryAfterMsFromHeader(resp.Header); ms > 0 {
+				dur = time.Duration(ms) * time.Millisecond
+				source = "retry-after"
+			}
+		case resp.StatusCode == 402:
+			dur = 30 * time.Minute
+		case resp.StatusCode == 401 || resp.StatusCode == 403:
+			dur = 30 * time.Minute
+		case resp.StatusCode >= 500:
+			dur = time.Minute
+			source = "retry-after-or-local"
+		}
+		if dur > 0 {
+			o.noteCooldown(src.ID, dur, code, source)
+		}
+		return nil, fmt.Errorf("OpenAI 源 HTTP %d（%s）：%s", resp.StatusCode, code, msg)
+	}
+	o.clearCooldown(src.ID)
+	// 补上对外 model id，保持与其他桥一致
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(raw, &obj) == nil && obj != nil {
+		if mb, err := json.Marshal(req.Model); err == nil {
+			obj["model"] = mb
+			if b, err := json.Marshal(obj); err == nil {
+				return b, nil
+			}
+		}
+	}
+	return raw, nil
+}
+
+func redactKey(s, key string) string {
+	if key == "" || len(key) < 6 {
+		return s
+	}
+	return strings.ReplaceAll(s, key, "***")
+}
+
+func (o *OpenAICompat) noteCooldown(id string, d time.Duration, code, source string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.cool == nil {
+		o.cool = map[string]openaiCompatCool{}
+	}
+	o.cool[id] = openaiCompatCool{until: time.Now().Add(d), code: code, source: source}
+}
+
+func (o *OpenAICompat) clearCooldown(id string) {
+	o.mu.Lock()
+	delete(o.cool, id)
+	o.mu.Unlock()
+}
+
+func (o *OpenAICompat) Cooldowns() map[string]CooldownState {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	out := make(map[string]CooldownState, len(o.cool))
+	for id, c := range o.cool {
+		if st := cooldownFromUntil(c.until, c.code, c.source); st.Active {
+			out[id] = st
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}

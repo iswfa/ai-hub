@@ -282,6 +282,68 @@ func (r *Registry) Register(a adapters.Adapter) {
 	r.adapters = append(r.adapters, a)
 }
 
+// RegisterOrReplace 注册或原地替换一个桥（用于宿主动态增删 OpenAI 协议 API 源）。
+func (r *Registry) RegisterOrReplace(a adapters.Adapter) {
+	id := a.Info().ID
+	r.mu.Lock()
+	if _, ok := r.byID[id]; ok {
+		for i, old := range r.adapters {
+			if old.Info().ID == id {
+				r.adapters[i] = a
+				break
+			}
+		}
+		r.byID[id] = a
+		r.mu.Unlock()
+	} else {
+		r.adapters = append(r.adapters, a)
+		r.byID[id] = a
+		r.mu.Unlock()
+	}
+	r.modelsMu.Lock()
+	delete(r.modelsCache, id)
+	r.modelsMu.Unlock()
+}
+
+// Unregister 移除一个桥（并清理其模型缓存与顺序项）。
+func (r *Registry) Unregister(id string) {
+	r.mu.Lock()
+	delete(r.byID, id)
+	out := make([]adapters.Adapter, 0, len(r.adapters))
+	for _, a := range r.adapters {
+		if a.Info().ID != id {
+			out = append(out, a)
+		}
+	}
+	r.adapters = out
+	order := make([]string, 0, len(r.order))
+	for _, x := range r.order {
+		if x != id {
+			order = append(order, x)
+		}
+	}
+	r.order = order
+	r.mu.Unlock()
+	r.modelsMu.Lock()
+	delete(r.modelsCache, id)
+	r.modelsMu.Unlock()
+	r.policyMu.Lock()
+	if r.policy.Gates.MaxConcurrentPerBridge != nil {
+		delete(r.policy.Gates.MaxConcurrentPerBridge, id)
+	}
+	if len(r.policy.EnabledBridges) > 0 {
+		kept := make([]string, 0, len(r.policy.EnabledBridges))
+		for _, x := range r.policy.EnabledBridges {
+			if x != id {
+				kept = append(kept, x)
+			}
+		}
+		r.policy.EnabledBridges = kept
+		_ = saveRoutingPolicy(r.dataDir, r.policy)
+	}
+	r.policyMu.Unlock()
+}
+
 // Bridges 返回所有桥的 id/静态信息/状态（给宿主 UI 用）。
 func (r *Registry) Bridges() []map[string]any {
 	r.mu.RLock()
