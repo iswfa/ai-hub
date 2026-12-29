@@ -214,6 +214,16 @@ func registerSourceRoutes(mux *http.ServeMux, reg *core.Registry, mgr *openaiSou
 		if v, ok := raw["capabilities"]; ok && string(v) == "null" {
 			cur.Capabilities = nil
 		}
+		if v, ok := raw["defaultThinkingEfforts"]; ok {
+			if string(v) == "null" {
+				cur.DefaultThinkingEfforts = nil
+			} else {
+				var efforts map[string]string
+				if json.Unmarshal(v, &efforts) == nil {
+					cur.DefaultThinkingEfforts = efforts
+				}
+			}
+		}
 		if patch.SupportsImages {
 			cur.SupportsImages = true
 		}

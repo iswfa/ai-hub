@@ -93,6 +93,9 @@ func openaiSourcePublic(s adapters.OpenAICompatSource) map[string]any {
 	if s.Vendor != "" {
 		out["vendor"] = s.Vendor
 	}
+	if len(s.DefaultThinkingEfforts) > 0 {
+		out["defaultThinkingEfforts"] = s.DefaultThinkingEfforts
+	}
 	if s.Kind != "" {
 		out["kind"] = s.Kind
 	}

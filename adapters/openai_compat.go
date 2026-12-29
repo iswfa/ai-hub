@@ -31,6 +31,8 @@ type OpenAICompatSource struct {
 	Capabilities   *OpenAICompatCapabilities `json:"capabilities,omitempty"`
 	SupportsImages bool                      `json:"supportsImages,omitempty"` // 该源是否声明支持图片输入
 	ImageModels    []string                  `json:"imageModels,omitempty"`    // 可选：只有列出的模型支持图片
+	// DefaultThinkingEfforts 与 WorkBuddy 桥一致：modelId → 默认推理档位（"" / "*" 表示全源默认）。
+	DefaultThinkingEfforts map[string]string `json:"defaultThinkingEfforts,omitempty"`
 }
 
 type OpenAICompatCapabilities struct {
@@ -219,7 +221,8 @@ func (o *OpenAICompat) Settings() map[string]any {
 		"baseUrl": s.BaseURL, "models": s.Models, "defaultModel": s.DefaultModel,
 		"enabled": s.IsEnabled(), "supportsImages": s.SupportsImages,
 		"imageModels": s.ImageModels, "capabilities": s.Capabilities,
-		"hasApiKey": s.APIKey != "", "hasKey": s.APIKey != "",
+		"defaultThinkingEfforts": s.DefaultThinkingEfforts,
+		"hasApiKey":              s.APIKey != "", "hasKey": s.APIKey != "",
 	}
 }
 
@@ -267,6 +270,21 @@ func (o *OpenAICompat) UpdateSettings(patch map[string]any) error {
 			if json.Unmarshal(b, &cap) == nil {
 				cur.Capabilities = &cap
 			}
+		}
+	}
+	if v, has := patch["defaultThinkingEfforts"]; has {
+		if v == nil {
+			cur.DefaultThinkingEfforts = nil
+		} else if m, ok := v.(map[string]any); ok {
+			out := map[string]string{}
+			for k, x := range m {
+				if s, ok := x.(string); ok && strings.TrimSpace(s) != "" {
+					out[strings.TrimSpace(k)] = strings.TrimSpace(s)
+				}
+			}
+			cur.DefaultThinkingEfforts = out
+		} else if m, ok := v.(map[string]string); ok {
+			cur.DefaultThinkingEfforts = m
 		}
 	}
 	if err := OpenAICompatValidateSource(cur); err != nil {
@@ -586,6 +604,14 @@ func (o *OpenAICompat) Chat(ctx context.Context, req ChatRequest) ([]byte, error
 	}
 	if req.ReasoningEffort != "" {
 		body["reasoning_effort"] = req.ReasoningEffort
+	} else if len(src.DefaultThinkingEfforts) > 0 {
+		effort := src.DefaultThinkingEfforts[req.Model]
+		if effort == "" {
+			effort = src.DefaultThinkingEfforts["*"]
+		}
+		if effort != "" {
+			body["reasoning_effort"] = effort
+		}
 	}
 	sendOnce := func() (int, []byte, http.Header, error) {
 		httpReq, err := o.authedReq(ctx, http.MethodPost, "/chat/completions", body)

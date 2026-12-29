@@ -187,3 +187,61 @@ func TestAuditGaps(t *testing.T) {
 		t.Fatalf("enabledSources alias failed: %d %s", st, body)
 	}
 }
+
+func TestReasoningEffortSettingsApplied(t *testing.T) {
+	var gotEffort string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/models") {
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{
+				{"id": "m1", "effort": map[string]any{"supported_levels": []string{"low", "high", "max"}, "default_level": "high"}},
+			}})
+			return
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		gotEffort, _ = body["reasoning_effort"].(string)
+		_ = json.NewEncoder(w).Encode(map[string]any{"choices": []map[string]any{{"message": map[string]any{"content": "ok"}}}})
+	}))
+	defer upstream.Close()
+
+	reg := core.NewRegistry()
+	srv := httptest.NewServer(Server(reg, core.NewScan(reg), nil, t.TempDir()))
+	defer srv.Close()
+	create := `{"id":"openai-effort","label":"Effort","baseUrl":"` + upstream.URL + `/v1","apiKey":"sk-eff","models":["m1"],"defaultThinkingEfforts":{"m1":"low"}}`
+	resp, err := http.Post(srv.URL+"/api/sources", "application/json", strings.NewReader(create))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("create failed: %d", resp.StatusCode)
+	}
+	// /api/bridges/{id}/settings 可见档位配置
+	resp, err = http.Get(srv.URL + "/api/bridges/openai-effort/settings")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(raw), `"defaultThinkingEfforts":{"m1":"low"}`) {
+		t.Fatalf("settings missing effort: %s", raw)
+	}
+	// 请求不传 reasoning_effort 时自动应用默认档位 low
+	resp, err = http.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"openai-effort/m1","messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if gotEffort != "low" {
+		t.Fatalf("default effort not applied: %q", gotEffort)
+	}
+	// 显式传 max 覆盖默认
+	resp, err = http.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"openai-effort/m1","reasoning_effort":"max","messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if gotEffort != "max" {
+		t.Fatalf("explicit effort not applied: %q", gotEffort)
+	}
+}
