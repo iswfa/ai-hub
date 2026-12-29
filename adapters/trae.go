@@ -472,6 +472,8 @@ type traePoolEntry struct {
 	cooldownUntil time.Time
 	failures      int
 	lastErr       string
+	retryAtMs     int64  // 上游明确给出重置时间时优先用（0 表示本地指数退避）
+	source        string // upstream-message / local-exponential-backoff
 }
 
 func NewTrae(dataDir string) *Trae {
@@ -887,7 +889,7 @@ func (t *Trae) usableCredIdx(start int) int {
 	defer t.poolMu.Unlock()
 	for i := 0; i < n; i++ {
 		idx := (start + i) % n
-		if e, ok := t.pool[idx]; ok && e.cooldownUntil.After(now) {
+		if e, ok := t.pool[idx]; ok && traePoolRetryAt(e).After(now) {
 			continue
 		}
 		return idx
@@ -916,7 +918,26 @@ func (t *Trae) markPoolFailure(idx int, kind, msg string) {
 		d = 0
 	}
 	e.cooldownUntil = time.Now().Add(d)
+	if reset := traeUpstreamResetAt(msg); reset > time.Now().UnixMilli() {
+		e.retryAtMs = reset
+		e.source = "upstream-message"
+	} else {
+		e.retryAtMs = 0
+		if d > 0 {
+			e.source = "local-exponential-backoff"
+		} else {
+			e.source = ""
+		}
+	}
 	t.pool[idx] = e
+}
+
+// traePoolRetryAt 取该账号实际恢复时间（上游明确给出的重置时间优先）。
+func traePoolRetryAt(e traePoolEntry) time.Time {
+	if e.retryAtMs > 0 {
+		return time.UnixMilli(e.retryAtMs)
+	}
+	return e.cooldownUntil
 }
 
 func (t *Trae) markPoolSuccess(idx int) {

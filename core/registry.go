@@ -510,6 +510,37 @@ func (r *Registry) ListAccounts(id string) []map[string]any {
 	return nil
 }
 
+// AccountCooldowns 返回某桥当前所有冷却条目（账号或账号+模型粒度），供宿主/调用方退避。
+func (r *Registry) AccountCooldowns(id string) map[string]adapters.CooldownState {
+	r.mu.RLock()
+	a := r.byID[id]
+	r.mu.RUnlock()
+	if a == nil {
+		return nil
+	}
+	if p, ok := a.(adapters.CooldownProvider); ok {
+		return p.Cooldowns()
+	}
+	return nil
+}
+
+// AllCooldowns 返回全部桥的当前冷却（按桥 id 分组，只含活跃条目）。
+func (r *Registry) AllCooldowns() map[string]map[string]adapters.CooldownState {
+	r.mu.RLock()
+	ids := make([]string, 0, len(r.byID))
+	for id := range r.byID {
+		ids = append(ids, id)
+	}
+	r.mu.RUnlock()
+	out := map[string]map[string]adapters.CooldownState{}
+	for _, id := range ids {
+		if st := r.AccountCooldowns(id); len(st) > 0 {
+			out[id] = st
+		}
+	}
+	return out
+}
+
 // ExportAccounts 导出某桥的账号转移记录（仅支持 AccountExporter 的桥）。
 func (r *Registry) ExportAccounts(id string, ids []string) ([]map[string]any, error) {
 	a, ok := r.get(id)

@@ -29,6 +29,7 @@ func Server(reg *core.Registry, scan *core.Scan, shutdown func(), dataDir string
 	mux := http.NewServeMux()
 	auto := newAutomation(reg, dataDir)
 	auto.start(context.Background())
+	registerCooldownRoutes(mux, reg)
 
 	// ---- 管理面（宿主 UI 用）----
 	// /health 兼容 doubao2api 的返回面：宿主（WaLingo server.js）读 ready/accounts/warnings
@@ -36,7 +37,22 @@ func Server(reg *core.Registry, scan *core.Scan, shutdown func(), dataDir string
 	// 某桥的账号明细（卡内展开多号用）
 	mux.HandleFunc("GET /api/bridges/{id}/accounts", func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
-		writeJSON(w, 200, map[string]any{"ok": true, "id": id, "accounts": reg.ListAccounts(id)})
+		accounts := reg.ListAccounts(id)
+		cools := reg.AccountCooldowns(id)
+		for _, acc := range accounts {
+			aid, _ := acc["id"].(string)
+			if st, ok := accountCooldownFor(cools, aid); ok {
+				acc["cooldownRemainingMs"] = st.RemainingMs
+				acc["retryAtMs"] = st.RetryAtMs
+				if st.Code != "" {
+					acc["cooldownCode"] = st.Code
+				}
+				if st.Source != "" {
+					acc["cooldownSource"] = st.Source
+				}
+			}
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "id": id, "accounts": accounts, "cooldowns": cools})
 	})
 
 	// 账号转移（批量导出/导入，仅支持实现了 AccountExporter/AccountImporter 的桥，目前是 trae）。
@@ -505,11 +521,17 @@ func Server(reg *core.Registry, scan *core.Scan, shutdown func(), dataDir string
 				if me.Adapter != "" {
 					bridge = me.Adapter
 				}
-				writeJSON(w, status, mediaErrorResponse(me, receipt))
+				resp := mediaErrorResponse(me, receipt)
+				if errObj, ok := resp["error"].(map[string]any); ok {
+					applyCooldownToError(w, errObj, reg, bridge)
+				}
+				writeJSON(w, status, resp)
 				logMediaRequest(requestID, bridge, req.Model, req.Stream, req.MediaPolicy, receipt, me.Stage, me.Code, me.Message, time.Since(startedChat))
 				return
 			}
-			writeJSON(w, 502, map[string]any{"error": map[string]any{"message": err.Error(), "type": "upstream_error"}})
+			fallbackErr := map[string]any{"message": err.Error(), "type": "upstream_error"}
+			applyCooldownToError(w, fallbackErr, reg, bridge)
+			writeJSON(w, 502, map[string]any{"error": fallbackErr})
 			logMediaRequest(requestID, bridge, req.Model, req.Stream, req.MediaPolicy, receipt, "provider", "upstream_error", err.Error(), time.Since(startedChat))
 			return
 		}

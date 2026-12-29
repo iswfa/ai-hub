@@ -18,6 +18,7 @@ import (
 type apiFakeAdapter struct {
 	images bool
 	fail   error
+	cool   map[string]adapters.CooldownState
 }
 
 func (f *apiFakeAdapter) Info() adapters.Info {
@@ -51,6 +52,7 @@ func (f *apiFakeAdapter) MediaCapabilities(model string) adapters.MediaCapabilit
 }
 func (f *apiFakeAdapter) Login(ctx context.Context) (map[string]any, error) { return nil, nil }
 func (f *apiFakeAdapter) AutoCapture(ctx context.Context) (bool, string)    { return true, "ok" }
+func (f *apiFakeAdapter) Cooldowns() map[string]adapters.CooldownState      { return f.cool }
 
 func newAPIForTest(t *testing.T, images bool, fail error) *httptest.Server {
 	t.Helper()

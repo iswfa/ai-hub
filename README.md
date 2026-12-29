@@ -408,11 +408,20 @@ bridges/doubao/ 桥运行时（doubao2api.exe + LICENSE）
 | POST | `/api/bridges/{id}/accounts/{accountId}/active` | 切换该桥当前活跃账号（搭子 / Loomy / 豆包 / Trae） |
 | POST | `/api/bridges/{id}/accounts/export` | 导出账号转移文件（目前 Trae；body `{"ids":["trae-0"]}`，返回 DSH 兼容 JSON 数组） |
 | POST | `/api/bridges/{id}/accounts/import` | 导入账号转移文件（目前 Trae；body 为数组 / `{accounts:[...]}` / `{text:"<数组>"}`，1MB 上限） |
+| GET | `/api/cooldowns` | 全部桥当前冷却（按桥 id 分组，含账号/模型粒度、错误码、来源、恢复时间；不含凭据） |
+| GET | `/api/bridges/{id}/cooldowns` | 单个桥当前冷却（`{key: {active, code, source, remainingMs, retryAtMs}}`） |
 | GET / POST | `/api/automation` | 自动签到/自动抽奖配置（默认关闭，北京时间每天一次，配置存 `data/hub-automation.json`） |
 | POST | `/api/automation/run` | 立即执行 `{"task":"checkin"|"draw"}` |
 
 `GET /api/bridges` 增加能力标志：`supportsAccountQuota`、`supportsAccountCheckin`、`supportsDraw`、
 `supportsPoints`、`supportsAccountSwitch`。
+`GET /api/bridges/{id}/accounts` 每行在冷却时附 `cooldownRemainingMs`/`retryAtMs`/`cooldownCode`/`cooldownSource`，
+响应顶层另带 `cooldowns`。`POST /v1/chat/completions` 若命中的桥处于冷却，错误响应会带
+`Retry-After`（秒）、`X-Hub-Retry-After-Ms`、`X-Hub-Retry-At-Ms`、`X-Hub-Cooldown-Code`、
+`X-Hub-Cooldown-Key` 响应头，以及 `error` 内的 `retry_after_ms`/`retry_after_seconds`/
+`retry_at_ms`/`cooldown_code`/`cooldown_source`/`cooldown_key` 字段，调用方可据此主动退避。
+冷却来源：`upstream-message`（上游明确给出重置时间）、`retry-after-or-local`（搭子/Loomy 从
+`Retry-After` 解析或本地 60s 兜底）、`local-exponential-backoff`（Trae/豆包本地退避，上游未给恢复时间）。
 账号 id 可能含 `#`（如 `刑刑星#0`），放进 URL 时请 **encodeURIComponent**（`%23`）。
 `GET /v1/models` 的模型对象里新增 `creditMultiplier`（上游有就带，没有就不出现；0 表示免费）。
 > 账号导出接口会返回 access/refresh token（与 DSH 插件账号转移文件同格式），属于敏感数据：
