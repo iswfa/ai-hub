@@ -21,6 +21,9 @@ type OpenAICompatModelMeta struct {
 	MaxOutputTokens  int      `json:"maxOutputTokens,omitempty"`
 	InputModalities  []string `json:"inputModalities,omitempty"`
 	OutputModalities []string `json:"outputModalities,omitempty"`
+	// ReasoningLevels / DefaultReasoningEffort 来自上游 effort.supported_levels 等声明；没有就为空。
+	ReasoningLevels        []string `json:"reasoningLevels,omitempty"`
+	DefaultReasoningEffort string   `json:"defaultReasoningEffort,omitempty"`
 	// CapabilitySource: "upstream"=上游 /models 声明；"catalog"=公开模型家族识图表；"unknown"=上游未声明
 	CapabilitySource string `json:"capabilitySource,omitempty"`
 }
@@ -142,9 +145,24 @@ func parseModelEntry(id string, m map[string]json.RawMessage) OpenAICompatModelM
 	if len(outputModal) == 0 {
 		outputModal = metaStrings(m, "output_modalities", "outputModalities")
 	}
+	var effortLevels []string
+	defaultEffort := ""
+	for _, k := range []string{"effort", "reasoning_effort", "reasoning"} {
+		if sub := metaMap(m, k); sub != nil {
+			effortLevels = metaStrings(sub, "supported_levels", "supportedLevels", "levels", "supported_efforts")
+			defaultEffort = metaString(sub, "default_level", "defaultLevel", "default")
+			if len(effortLevels) > 0 || defaultEffort != "" {
+				break
+			}
+		}
+	}
+	if len(effortLevels) == 0 {
+		effortLevels = metaStrings(m, "reasoning_levels", "reasoningLevels", "supported_efforts")
+	}
 	return OpenAICompatModelMeta{
 		ID: id, Name: name, ContextWindow: cw, MaxOutputTokens: out,
 		InputModalities: modal, OutputModalities: outputModal, CapabilitySource: source,
+		ReasoningLevels: effortLevels, DefaultReasoningEffort: defaultEffort,
 	}
 }
 

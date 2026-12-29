@@ -480,7 +480,14 @@ func (o *OpenAICompat) Models(ctx context.Context) ([]Model, error) {
 			ContextBudget:        capBudgetOf(src),
 			ContextBudgetOptions: capBudgetOptionsOf(src),
 			CapabilitySource:     capSrc,
+			ReasoningLevels:      meta.ReasoningLevels,
 		})
+		if hasMeta && len(meta.ReasoningLevels) > 0 {
+			out[len(out)-1].Reasoning = &ModelReasoning{
+				SupportedEfforts: meta.ReasoningLevels,
+				DefaultEffort:    meta.DefaultReasoningEffort,
+			}
+		}
 	}
 	o.mu.Lock()
 	o.models, o.modelsAt = out, time.Now()

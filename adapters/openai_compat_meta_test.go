@@ -80,3 +80,33 @@ func TestFetchOpenAIModelMetaModelsMap(t *testing.T) {
 	}
 	_ = json.Valid([]byte(body))
 }
+
+func TestFetchOpenAIModelMetaEffortLevels(t *testing.T) {
+	body := `{"data":[
+		{"id":"deepseek-flash","name":"DeepSeek-V4.1-Flash","context_window":1048576,
+		 "input_modalities":["text","image"],
+		 "effort":{"supported_levels":["low","high","max"],"default_level":"high"}},
+		{"id":"deepseek-v4-pro","name":"DeepSeek-V4-Pro","context_window":1048576,
+		 "input_modalities":["text"],
+		 "effort":{"supported_levels":["low","high","max"],"default_level":"high"}}
+	]}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+	got, err := FetchOpenAIModelMeta(context.Background(), srv.URL, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]OpenAICompatModelMeta{}
+	for _, m := range got {
+		byID[m.ID] = m
+	}
+	if len(byID["deepseek-flash"].ReasoningLevels) != 3 || byID["deepseek-flash"].DefaultReasoningEffort != "high" {
+		t.Fatalf("effort not parsed: %+v", byID["deepseek-flash"])
+	}
+	if byID["deepseek-v4-pro"].CapabilitySource != "upstream" || len(byID["deepseek-v4-pro"].InputModalities) != 1 {
+		t.Fatalf("pro modalities wrong: %+v", byID["deepseek-v4-pro"])
+	}
+}
