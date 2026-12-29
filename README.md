@@ -24,6 +24,25 @@
 **它不是成品软件**：不带安装包、不带业务 UI。它是个组件——任何宿主（WaLingo、Go+WebView2 应用）
 拉起它，自己画界面，调它的 HTTP 接口即可。
 
+## 最近更新（2026-12-29）
+
+- **WorkBuddy 自定义安装路径自动发现**（`adapters/workbuddy_findexe.go` +
+  `adapters/workbuddy_discover_windows.go`）：原来只查 `LOCALAPPDATA`/`ProgramFiles(x86)` 下的
+  标准根目录，装在 `C:\wk\WorkBuddy` 这类自定义位置时找不到 exe。现在 `wbFindExe` 按以下顺序发现：
+  1. **`HUB_WORKBUDDY_EXE`** 显式覆盖（原样使用，**不做启动器解析**，保持精确路径语义）；
+  2. **运行中的进程**（`WorkBuddy`/`CodeBuddy`/`WorkBuddy-app`/`CodeBuddy-app` 的 `Path`）；
+  3. **开始菜单 / 桌面快捷方式**（当前用户+公共的 Start Menu、Desktop 下 `WorkBuddy|CodeBuddy*.lnk` 的 TargetPath）；
+  4. **卸载注册表** `DisplayIcon`/`InstallLocation`（HKCU/HKLM 及 HKLM WOW6432Node 的 Uninstall，按名称含 WorkBuddy/CodeBuddy 过滤）；
+  5. **App Paths** 注册表（HKCU/HKLM，含 32 位视图）；
+  6. 最后退回**标准安装根目录**（`LOCALAPPDATA`/`ProgramFiles`/`ProgramFiles(x86)` 下 `WorkBuddy`/`CodeBuddy`）。
+  - **启动器解析**：根目录 `WorkBuddy.exe` 可能只是启动器（`activation-log launch ...`），
+    任何来源拿到它都会优先解析同级 `versions/<数值最新>/WorkBuddy-app.exe`，没有 versions 才退回根 exe。
+  - **清洗**：去引号、去 `,0` 图标后缀、展开 `%VAR%` 环境变量；InstallLocation 是目录时自动拼 exe 名。
+  - **失败降级**：PowerShell 调用带 5 秒超时（`-NoProfile -NonInteractive`、隐藏窗口），
+    超时/无权限/COM 不可用/注册表键缺失都静默返回空并继续下一个来源；只读、不启动客户端、不写文件、不扫整盘。
+  - **测试开关**：`HUB_WORKBUDDY_NO_SYSTEM_DISCOVERY=1` 关闭系统级发现（进程/快捷方式/注册表），
+    让单测完全 hermetic；`HUB_WORKBUDDY_EXE` 仍优先。
+
 ## 最近更新（2026-12-26）
 
 - **豆包"退出再登录变多账号"修复**：原导入按 `sessionid` 去重，而 sessionid 每次重登都变，
@@ -53,6 +72,7 @@
   （`LOCALAPPDATA`/`ProgramFiles`/`ProgramFiles(x86)` 下 `WorkBuddy`/`CodeBuddy` 的 `Programs/<名>` 与 `<名>`），
   兼容 `WorkBuddy-app.exe`/`CodeBuddy-app.exe`/`WorkBuddy.exe`/`CodeBuddy.exe`，**按数值比版本**取最新，
   并支持 `HUB_WORKBUDDY_EXE` 环境变量指定自定义 exe 路径。找不到时报错列出已查目录。
+  （2026-12-29 起进一步支持自定义安装路径自动发现：进程/快捷方式/卸载注册表/App Paths，见上。）
 - **全桥路径可移植性审查**：逐桥核对安装位置/文件名假设，修掉两处硬编码——
   - **Loomy**：原写死 `C:\Users\Public\Loomy`（Windows 在非 C 盘会失效），改用 `%PUBLIC%` 动态解析 + `HUB_LOOMY_DIR` 覆盖。
   - **搭子**：集中为 `dumateAppDir()`（`%APPDATA%\qianfan-desktop-app`）+ `HUB_DUMATE_DIR` 覆盖。
