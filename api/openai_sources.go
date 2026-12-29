@@ -84,7 +84,13 @@ func openaiSourcePublic(s adapters.OpenAICompatSource) map[string]any {
 	out := map[string]any{
 		"id": s.ID, "label": s.Label, "baseUrl": s.BaseURL,
 		"models": s.Models, "supportsImages": s.SupportsImages,
-		"imageModels": s.ImageModels, "hasApiKey": s.APIKey != "",
+		"imageModels": s.ImageModels, "hasApiKey": s.APIKey != "", "hasKey": s.APIKey != "",
+	}
+	if s.Vendor != "" {
+		out["vendor"] = s.Vendor
+	}
+	if s.Kind != "" {
+		out["kind"] = s.Kind
 	}
 	return out
 }
@@ -98,7 +104,7 @@ func (m *openaiSourceManager) loadAndRegister() {
 	}
 }
 
-func registerOpenAISourceRoutes(mux *http.ServeMux, reg *core.Registry, dataDir string) {
+func registerOpenAISourceRoutes(mux *http.ServeMux, reg *core.Registry, dataDir string) *openaiSourceManager {
 	mgr := &openaiSourceManager{dataDir: dataDir, reg: reg}
 	mgr.loadAndRegister()
 
@@ -171,4 +177,5 @@ func registerOpenAISourceRoutes(mux *http.ServeMux, reg *core.Registry, dataDir 
 		reg.Unregister(id)
 		writeJSON(w, 200, map[string]any{"ok": true, "bridges": reg.Bridges()})
 	})
+	return mgr
 }

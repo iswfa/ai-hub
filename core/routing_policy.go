@@ -24,7 +24,7 @@ func sleepShort()  { time.Sleep(20 * time.Millisecond) }
 
 type RoutingRotation struct {
 	// Mode：ordered（默认，按 order 逐桥尝试，失败换下一桥）、sticky（只试首选桥，不跨桥）、
-	// round_robin（每轮从下一个桥开始，失败仍按序继续）。
+	// round_robin（每轮从下一个桥开始，失败仍按序继续）、random（每次随机打乱候选顺序）。
 	Mode string `json:"mode"`
 	// MaxBridgeFallback：无指定桥时最多尝试几个桥（0=不限）。
 	MaxBridgeFallback int `json:"maxBridgeFallback"`
@@ -102,7 +102,7 @@ func normalizeRoutingPolicy(pol *RoutingPolicy) {
 	if pol.Rotation.Mode == "" {
 		pol.Rotation.Mode = "ordered"
 	}
-	if pol.Rotation.Mode != "ordered" && pol.Rotation.Mode != "sticky" && pol.Rotation.Mode != "round_robin" {
+	if pol.Rotation.Mode != "" && pol.Rotation.Mode != "ordered" && pol.Rotation.Mode != "sticky" && pol.Rotation.Mode != "round_robin" && pol.Rotation.Mode != "random" {
 		pol.Rotation.Mode = "ordered"
 	}
 	if pol.Gates.OnSaturated == "" {
@@ -139,8 +139,8 @@ func normalizeRoutingPolicy(pol *RoutingPolicy) {
 }
 
 func validateRoutingPolicy(pol RoutingPolicy, knownBridges map[string]bool, strictEnabled bool) error {
-	if pol.Rotation.Mode != "" && pol.Rotation.Mode != "ordered" && pol.Rotation.Mode != "sticky" && pol.Rotation.Mode != "round_robin" {
-		return fmt.Errorf("rotation.mode 只支持 ordered / sticky / round_robin")
+	if pol.Rotation.Mode != "" && pol.Rotation.Mode != "ordered" && pol.Rotation.Mode != "sticky" && pol.Rotation.Mode != "round_robin" && pol.Rotation.Mode != "random" {
+		return fmt.Errorf("rotation.mode 只支持 ordered / sticky / round_robin / random")
 	}
 	if pol.Gates.OnSaturated != "" && pol.Gates.OnSaturated != "wait" && pol.Gates.OnSaturated != "fail" {
 		return fmt.Errorf("gates.onSaturated 只支持 wait / fail")

@@ -31,7 +31,10 @@ func registerRoutingRoutes(mux *http.ServeMux, reg *core.Registry) {
 		updateRouting(w, r, reg, "")
 	})
 	mux.HandleFunc("GET /api/routing/enabled", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, map[string]any{"ok": true, "enabledBridges": reg.RoutingPolicy().EnabledBridges})
+		writeJSON(w, 200, map[string]any{
+			"ok": true, "enabledBridges": reg.RoutingPolicy().EnabledBridges,
+			"enabledSources": reg.RoutingPolicy().EnabledBridges,
+		})
 	})
 	mux.HandleFunc("PUT /api/routing/enabled", func(w http.ResponseWriter, r *http.Request) {
 		updateRouting(w, r, reg, "enabled")
@@ -74,10 +77,18 @@ func updateRouting(w http.ResponseWriter, r *http.Request, reg *core.Registry, s
 		switch name {
 		case "enabledBridges":
 			var list []string
-			if string(v) == "null" {
+			if string(v) == "null" || string(v) == "" {
 				list = nil
 			} else if json.Unmarshal(v, &list) != nil {
 				panic(badField("enabledBridges 必须是字符串数组或 null"))
+			}
+			pol.EnabledBridges = list
+		case "enabledSources": // enabledBridges 的别名（语义扩大为"所有 source id"）
+			var list []string
+			if string(v) == "null" || string(v) == "" {
+				list = nil
+			} else if json.Unmarshal(v, &list) != nil {
+				panic(badField("enabledSources 必须是字符串数组或 null"))
 			}
 			pol.EnabledBridges = list
 		case "rotation":
@@ -203,10 +214,11 @@ func routingCapabilities(reg *core.Registry) map[string]any {
 		bridges = append(bridges, map[string]any{
 			"id": id, "label": b["label"], "loggedIn": b["loggedIn"],
 			"enabled": b["enabled"], "accounts": b["accounts"],
-			"supportsAccountOrder":        true, // /api/bridges/{id}/order 统一入口
-			"supportsAccountSwitch":       b["supportsAccountSwitch"] == true,
-			"supportsCooldown":            b["supportsCooldown"] == true,
-			"supportsAccountImportExport": id == "trae",
+			"supportsAccountOrder":         true, // /api/bridges/{id}/order 统一入口
+			"supportsAccountSwitch":        b["supportsAccountSwitch"] == true,
+			"supportsCooldown":             b["supportsCooldown"] == true,
+			"supportsAccountModelSettings": b["supportsAccountModelSettings"] == true,
+			"supportsAccountImportExport":  id == "trae",
 			"sourceType": func() string {
 				if strings.HasPrefix(id, "openai-") {
 					return "openai-compat"
@@ -222,7 +234,7 @@ func routingCapabilities(reg *core.Registry) map[string]any {
 		"delegatedGates": []string{
 			"per_account（由各桥自己的号池/冷却管理；hub 不预置死值）",
 		},
-		"rotationModes": []string{"ordered", "sticky", "round_robin"},
+		"rotationModes": []string{"ordered", "sticky", "round_robin", "random"},
 		"onSaturated":   []string{"wait", "fail"},
 		"endpoints": map[string]string{
 			"discovery":       "GET /api/routing（含 capabilities/策略/顺序/冷却/闸门占用）",
@@ -241,6 +253,7 @@ func routingCapabilities(reg *core.Registry) map[string]any {
 			"rotation.ordered":     "按 /api/order 顺序逐桥尝试；每桥内部按自己的号池/账号顺序与冷却轮号",
 			"rotation.sticky":      "只试第一个匹配的桥（指定桥时只试该桥），失败不换桥",
 			"rotation.round_robin": "auto 路由每轮从下一个桥开始；失败仍按序继续",
+			"rotation.random":      "auto 路由每次随机打乱候选 source 顺序；允许连续选中同一个；显式指定 source/model 不随机",
 			"gates":                "0=不限；满时 wait 排队（最多 queueTimeoutMs）或 fail 立即 429 + Retry-After",
 			"cooldowns":            "桥内部限流/风控冷却，通过 /api/cooldowns 与 /v1 错误头/字段透出，调用方据此退避",
 		},
@@ -250,11 +263,12 @@ func routingCapabilities(reg *core.Registry) map[string]any {
 func routingDeclaration(reg *core.Registry) map[string]any {
 	return map[string]any{
 		"ok": true, "schemaVersion": 1,
-		"capabilities": routingCapabilities(reg),
-		"policy":       reg.RoutingPolicy(),
-		"order":        reg.Order(),
-		"gateInFlight": reg.SchedulerStats(),
-		"cooldowns":    reg.AllCooldowns(),
+		"capabilities":   routingCapabilities(reg),
+		"policy":         reg.RoutingPolicy(),
+		"enabledSources": reg.RoutingPolicy().EnabledBridges,
+		"order":          reg.Order(),
+		"gateInFlight":   reg.SchedulerStats(),
+		"cooldowns":      reg.AllCooldowns(),
 	}
 }
 

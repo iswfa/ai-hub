@@ -32,7 +32,9 @@ func Server(reg *core.Registry, scan *core.Scan, shutdown func(), dataDir string
 	reg.LoadRoutingPolicy(dataDir)
 	registerRoutingRoutes(mux, reg)
 	registerCooldownRoutes(mux, reg)
-	registerOpenAISourceRoutes(mux, reg, dataDir)
+	sourceMgr := registerOpenAISourceRoutes(mux, reg, dataDir)
+	registerSourceRoutes(mux, reg, sourceMgr)
+	registerAccountSettingsRoutes(mux, reg)
 
 	// ---- 管理面（宿主 UI 用）----
 	// /health 兼容 doubao2api 的返回面：宿主（WaLingo server.js）读 ready/accounts/warnings
@@ -511,6 +513,14 @@ func Server(reg *core.Registry, scan *core.Scan, shutdown func(), dataDir string
 		out, receipt, err := reg.ChatWithMedia(r.Context(), req, requestID)
 		bridge := modelBridgePrefix(req.Model)
 		if err != nil {
+			var ambig *core.AmbiguousModelError
+			if errors.As(err, &ambig) {
+				writeJSON(w, 400, map[string]any{"error": map[string]any{
+					"code": "ambiguous_model", "message": ambig.Error(),
+					"type": "invalid_request_error", "candidates": ambig.Candidates,
+				}})
+				return
+			}
 			var ge *core.GateLimitError
 			if errors.As(err, &ge) {
 				writeGateLimitResponse(w, ge)

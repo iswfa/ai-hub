@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand"
 	"net"
 	"os"
 	"sort"
@@ -25,11 +26,14 @@ type Registry struct {
 	order    []string // 用户排的桥优先级；未列出的按注册顺序排后面
 	// 端口都动态分配：每个桥启动前先找一个空闲端口给它，绝不写死。
 
-	policyMu sync.RWMutex
-	policy   RoutingPolicy
-	sched    *RoutingScheduler
-	rr       uint64
-	dataDir  string
+	policyMu        sync.RWMutex
+	policy          RoutingPolicy
+	sched           *RoutingScheduler
+	rr              uint64
+	dataDir         string
+	accountSettings *adapters.AccountSettingsStore
+
+	// 账号级模型设置是否生效（由 LoadRoutingPolicy 初始化）
 
 	// 模型目录缓存：/v1/models 与 auto 路由共用，避免每次请求都打上游。
 	modelsMu    sync.Mutex
@@ -107,8 +111,22 @@ func (r *Registry) LoadRoutingPolicy(dataDir string) {
 	r.policyMu.Lock()
 	r.dataDir = dataDir
 	r.policy = loadRoutingPolicy(dataDir)
+	r.accountSettings = adapters.NewAccountSettingsStore(dataDir)
 	r.policyMu.Unlock()
 }
+
+// AccountSettings 返回账号级模型设置存储（供 API 读写）。
+func (r *Registry) AccountSettings() *adapters.AccountSettingsStore {
+	r.policyMu.RLock()
+	defer r.policyMu.RUnlock()
+	if r.accountSettings == nil {
+		return adapters.NewAccountSettingsStore("")
+	}
+	return r.accountSettings
+}
+
+// errAccountModelNotAllowed 表示当前桥没有任何账号允许该模型，路由应跳过该桥。
+var errAccountModelNotAllowed = errors.New("该桥没有账号允许此模型")
 
 // RoutingPolicy 返回当前路由策略的副本。
 func (r *Registry) RoutingPolicy() RoutingPolicy {
@@ -251,12 +269,15 @@ func (r *Registry) ordered() []adapters.Adapter {
 		all = filtered
 	}
 	if len(order) == 0 {
+		if mode == "random" && len(all) > 1 {
+			rand.Shuffle(len(all), func(i, j int) { all[i], all[j] = all[j], all[i] })
+		}
 		return all
 	}
 	out := make([]adapters.Adapter, 0, len(all))
 	seen := map[string]bool{}
 	for _, id := range order {
-		if a, ok := r.byID[id]; ok && !seen[id] {
+		if a, ok := r.byID[id]; ok && !seen[id] && (enabled == nil || enabled[id]) {
 			out = append(out, a)
 			seen[id] = true
 		}
@@ -269,6 +290,9 @@ func (r *Registry) ordered() []adapters.Adapter {
 	if mode == "round_robin" && len(out) > 1 {
 		start := int(cursor % uint64(len(out)))
 		out = append(out[start:], out[:start]...)
+	}
+	if mode == "random" && len(out) > 1 {
+		rand.Shuffle(len(out), func(i, j int) { out[i], out[j] = out[j], out[i] })
 	}
 	return out
 }
@@ -358,6 +382,9 @@ func (r *Registry) Bridges() []map[string]any {
 		_, hasDraw := a.(adapters.DrawProvider)
 		_, hasPoints := a.(adapters.AccountPointsProvider)
 		_, hasSwitch := a.(adapters.ActiveAccountSetter)
+		_, hasAccLister := a.(adapters.AccountLister)
+		_, hasPin := a.(adapters.AccountPinSetter)
+		supportsAccModelSettings := hasAccLister && hasPin
 		_, hasCooldown := a.(adapters.CooldownProvider)
 		out = append(out, map[string]any{
 			"id": info.ID, "label": info.Label, "hint": info.Hint,
@@ -368,7 +395,8 @@ func (r *Registry) Bridges() []map[string]any {
 			"supportsAccountQuota": hasAccountQuota, "supportsAccountCheckin": hasAccountCheckin,
 			"supportsDraw":   hasDraw,
 			"supportsPoints": hasPoints, "supportsAccountSwitch": hasSwitch,
-			"supportsCooldown": hasCooldown,
+			"supportsAccountModelSettings": supportsAccModelSettings,
+			"supportsCooldown":             hasCooldown,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i]["id"].(string) < out[j]["id"].(string) })
@@ -381,6 +409,18 @@ func (r *Registry) get(id string) (adapters.Adapter, bool) {
 	defer r.mu.RUnlock()
 	a, ok := r.byID[id]
 	return a, ok
+}
+
+// GetBridge 按 id 取适配器（供 API 层查询能力/元数据）。
+func (r *Registry) GetBridge(id string) (adapters.Adapter, bool) { return r.get(id) }
+
+// ModelsForBridge 返回单个桥的模型列表（供 /api/sources 统计模型数）。
+func (r *Registry) ModelsForBridge(ctx context.Context, id string) []adapters.Model {
+	a, ok := r.get(id)
+	if !ok || !a.State().LoggedIn {
+		return nil
+	}
+	return r.modelsFor(ctx, a)
 }
 
 // Start 启动某个桥：先找一个空闲端口，再交给适配器。
@@ -487,6 +527,35 @@ func (r *Registry) BridgeStats(id string) (map[string]any, error) {
 }
 
 // Models 聚合所有已登录桥的模型（id 带桥前缀，便于路由）。
+func sourceKindVendorOf(a adapters.Adapter) (kind, vendor string) {
+	id := a.Info().ID
+	if s, ok := a.(interface{ SourceKind() string }); ok && s.SourceKind() == "openai_compat" {
+		kind = "openai_compat"
+		if s, ok := a.(interface{ SourceVendor() string }); ok {
+			vendor = s.SourceVendor()
+		}
+		return
+	}
+	if strings.HasPrefix(id, "openai-") {
+		kind = "openai_compat"
+		return
+	}
+	kind = "bridge"
+	switch id {
+	case "doubao":
+		vendor = "豆包"
+	case "loomy":
+		vendor = "讯飞"
+	case "dumate":
+		vendor = "百度"
+	case "trae":
+		vendor = "Trae"
+	case "workbuddy":
+		vendor = "腾讯"
+	}
+	return
+}
+
 func (r *Registry) Models(ctx context.Context) []map[string]any {
 	r.mu.RLock()
 	list := append([]adapters.Adapter(nil), r.adapters...)
@@ -526,6 +595,16 @@ func (r *Registry) Models(ctx context.Context) []map[string]any {
 				"id": m.ID, "object": "model", "owned_by": m.Bridge,
 				"raw": m.Raw, "bridge": m.Bridge, "label": m.Label,
 				"bridgeLabel": labels[m.Bridge],
+			}
+			entry["sourceId"] = m.Bridge
+			entry["sourceLabel"] = labels[m.Bridge]
+			if kind, vendor := sourceKindVendorOf(list[i]); true {
+				if kind != "" {
+					entry["sourceKind"] = kind
+				}
+				if vendor != "" {
+					entry["vendor"] = vendor
+				}
 			}
 			if m.CreditMultiplier != nil {
 				entry["creditMultiplier"] = *m.CreditMultiplier
@@ -655,6 +734,24 @@ func (r *Registry) ChatWithMedia(ctx context.Context, req adapters.ChatRequest, 
 	if want == "" || want == "auto" {
 		want = ""
 	}
+	// 裸模型名在多个 source 中重复时返回明确歧义错误与候选，不让宿主/用户猜
+	if want != "" && rotation.Mode != "sticky" {
+		var candidates []string
+		for _, a := range list {
+			if !a.State().LoggedIn {
+				continue
+			}
+			for _, m := range r.modelsFor(ctx, a) {
+				if m.Raw == want {
+					candidates = append(candidates, a.Info().ID)
+					break
+				}
+			}
+		}
+		if len(candidates) > 1 {
+			return nil, receipt, &AmbiguousModelError{Model: want, Candidates: candidates}
+		}
+	}
 	var lastErr error
 	lastReceipt := receipt
 	tried := 0
@@ -729,6 +826,11 @@ func (r *Registry) chatOne(ctx context.Context, a adapters.Adapter, model string
 	one := req
 	one.Model = model
 	one.Messages = msgs
+	restore, aerr := r.applyAccountModelSettings(a, model, hasMedia)
+	if aerr != nil {
+		return nil, receipt, aerr
+	}
+	defer restore()
 	out, err := a.Chat(ctx, one)
 	if err != nil {
 		if hasMedia || receipt.Received.Images+receipt.Received.Files > 0 {
@@ -737,6 +839,51 @@ func (r *Registry) chatOne(ctx context.Context, a adapters.Adapter, model string
 		return nil, receipt, err
 	}
 	return out, receipt, nil
+}
+
+// applyAccountModelSettings 按账号级设置挑选可用账号：
+// activeAccount 优先；它不允许该模型时按池内顺序找第一个允许的账号，并在本次调用后恢复原 active。
+func (r *Registry) applyAccountModelSettings(a adapters.Adapter, model string, hasMedia bool) (func(), error) {
+	noop := func() {}
+	store := r.AccountSettings()
+	lister, ok1 := a.(adapters.AccountLister)
+	setter, ok2 := a.(adapters.AccountPinSetter)
+	if !ok1 || !ok2 || store == nil {
+		return noop, nil
+	}
+	bridge := a.Info().ID
+	accounts := lister.ListAccounts()
+	if len(accounts) == 0 {
+		return noop, nil
+	}
+	activeID, eligible := "", []string{}
+	for _, acc := range accounts {
+		id, _ := acc["id"].(string)
+		if id == "" || acc["enabled"] == false {
+			continue
+		}
+		if acc["active"] == true && activeID == "" {
+			activeID = id
+		}
+		if store.Allows(bridge, id, model, hasMedia) {
+			eligible = append(eligible, id)
+		}
+	}
+	if len(eligible) == 0 {
+		return noop, fmt.Errorf("%w：%s/%s", errAccountModelNotAllowed, bridge, model)
+	}
+	if activeID != "" && store.Allows(bridge, activeID, model, hasMedia) {
+		return noop, nil
+	}
+	chosen := eligible[0]
+	if err := setter.SetActiveAccount(chosen); err != nil {
+		return noop, err
+	}
+	return func() {
+		if activeID != "" {
+			_ = setter.SetActiveAccount(activeID)
+		}
+	}, nil
 }
 
 // ListAccounts 返回某桥的账号明细（可选接口；不支持的桥返回 nil）。

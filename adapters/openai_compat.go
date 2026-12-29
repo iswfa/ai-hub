@@ -19,35 +19,88 @@ import (
 
 // OpenAICompatSource 一条用户配置的 API 源（apiKey 只在内存与 0600 配置文件里，绝不出接口）。
 type OpenAICompatSource struct {
-	ID             string   `json:"id"`                       // 桥 id，如 "openai-deepseek"
-	Label          string   `json:"label"`                    // 显示名
-	BaseURL        string   `json:"baseUrl"`                  // 如 "https://api.deepseek.com/v1"
-	APIKey         string   `json:"apiKey"`                   // Bearer token（可空，本机无鉴权端点）
-	Models         []string `json:"models,omitempty"`         // 静态模型列表；为空则拉 /models
-	SupportsImages bool     `json:"supportsImages,omitempty"` // 该源是否声明支持图片输入
-	ImageModels    []string `json:"imageModels,omitempty"`    // 可选：只有列出的模型支持图片
+	ID             string                    `json:"id"`                     // 桥 id，如 "openai-deepseek"
+	Kind           string                    `json:"kind,omitempty"`         // 固定 "openai_compat"
+	Label          string                    `json:"label"`                  // 显示名
+	Vendor         string                    `json:"vendor,omitempty"`       // 厂商名（前端展示用）
+	BaseURL        string                    `json:"baseUrl"`                // 如 "https://api.deepseek.com/v1"
+	APIKey         string                    `json:"apiKey"`                 // Bearer token（可空，本机无鉴权端点）
+	Models         []string                  `json:"models,omitempty"`       // 静态模型列表；为空则拉 /models
+	DefaultModel   string                    `json:"defaultModel,omitempty"` // 默认模型（供 /api/sources/test）
+	Enabled        *bool                     `json:"enabled,omitempty"`      // 是否参与自动路由；nil=true
+	Capabilities   *OpenAICompatCapabilities `json:"capabilities,omitempty"`
+	SupportsImages bool                      `json:"supportsImages,omitempty"` // 该源是否声明支持图片输入
+	ImageModels    []string                  `json:"imageModels,omitempty"`    // 可选：只有列出的模型支持图片
+}
+
+type OpenAICompatCapabilities struct {
+	InputModalities []string       `json:"inputModalities,omitempty"`
+	Media           map[string]any `json:"media,omitempty"`
+	ContextWindow   int            `json:"contextWindow,omitempty"`
+}
+
+func (s *OpenAICompatSource) IsEnabled() bool {
+	return s.Enabled == nil || *s.Enabled
+}
+
+// SupportsImageModel 按保守声明判断某模型能否识图（默认只文本，显式声明后才支持）。
+func (s *OpenAICompatSource) SupportsImageModel(model string) bool {
+	allowed := s.SupportsImages
+	if s.Capabilities != nil && len(s.Capabilities.InputModalities) > 0 {
+		allowed = false
+		for _, m := range s.Capabilities.InputModalities {
+			if strings.EqualFold(m, "image") {
+				allowed = true
+				break
+			}
+		}
+	}
+	if len(s.ImageModels) > 0 {
+		if !allowed {
+			return false
+		}
+		for _, m := range s.ImageModels {
+			if strings.EqualFold(m, model) {
+				return true
+			}
+		}
+		return false
+	}
+	return allowed
 }
 
 func OpenAICompatSanitizeID(raw, label string) string {
 	s := strings.ToLower(strings.TrimSpace(raw))
 	if s == "" {
 		s = strings.ToLower(strings.TrimSpace(label))
+		var b strings.Builder
+		b.WriteString("openai-")
+		lastDash := false
+		for _, r := range s {
+			if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+				b.WriteRune(r)
+				lastDash = false
+			} else if !lastDash && b.Len() > 7 {
+				b.WriteByte('-')
+				lastDash = true
+			}
+		}
+		out := strings.TrimRight(b.String(), "-")
+		if out == "openai" {
+			return "openai-source"
+		}
+		return out
 	}
+	// 用户显式指定了 id：只清理非法字符（允许 [a-z0-9_-]，不允许 /）
 	var b strings.Builder
-	b.WriteString("openai-")
-	lastDash := false
 	for _, r := range s {
-		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
 			b.WriteRune(r)
-			lastDash = false
-		} else if !lastDash && b.Len() > 7 {
-			b.WriteByte('-')
-			lastDash = true
 		}
 	}
-	out := strings.TrimRight(b.String(), "-")
-	if out == "openai" {
-		out = "openai-source"
+	out := strings.Trim(b.String(), "_-")
+	if out == "" {
+		return "openai-source"
 	}
 	return out
 }
@@ -125,6 +178,38 @@ func (o *OpenAICompat) AutoCapture(ctx context.Context) (bool, string) {
 	return true, "OpenAI 协议 API 源已就绪"
 }
 
+// SourceMeta 给 /api/sources 统一列表用；永不返回明文 apiKey。
+func (o *OpenAICompat) SourceMeta() (kind, label, vendor, baseurlHost, keyMask string, hasKey bool, enabled bool) {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	kind = "openai_compat"
+	label, vendor = o.src.Label, o.src.Vendor
+	if u, err := url.Parse(o.src.BaseURL); err == nil {
+		baseurlHost = u.Host
+	}
+	key := o.src.APIKey
+	hasKey = key != ""
+	if hasKey {
+		if len(key) > 8 {
+			keyMask = key[:4] + "***" + key[len(key)-4:]
+		} else {
+			keyMask = "***"
+		}
+	}
+	enabled = o.src.IsEnabled()
+	return
+}
+
+// SourceVendor 给 /v1/models 的 vendor 字段使用。
+func (o *OpenAICompat) SourceVendor() string {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	return o.src.Vendor
+}
+
+// SourceKind 供 /v1/models 与 /api/sources 识别来源类别（不靠 id 前缀猜测）。
+func (o *OpenAICompat) SourceKind() string { return "openai_compat" }
+
 func (o *OpenAICompat) Login(ctx context.Context) (map[string]any, error) {
 	return map[string]any{"mode": "config", "message": "OpenAI 协议源由宿主通过 /api/openai-sources 配置"}, nil
 }
@@ -132,17 +217,7 @@ func (o *OpenAICompat) Login(ctx context.Context) (map[string]any, error) {
 func (o *OpenAICompat) MediaCapabilities(model string) MediaCapabilities {
 	o.mu.RLock()
 	defer o.mu.RUnlock()
-	allowed := o.src.SupportsImages
-	if len(o.src.ImageModels) > 0 {
-		allowed = false
-		for _, m := range o.src.ImageModels {
-			if strings.EqualFold(m, model) {
-				allowed = true
-				break
-			}
-		}
-	}
-	if !allowed {
+	if !o.src.SupportsImageModel(model) {
 		return MediaCapabilities{}
 	}
 	return MediaCapabilities{

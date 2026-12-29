@@ -89,11 +89,14 @@ func TestOpenAICompatRateLimitCooldownAndRedaction(t *testing.T) {
 }
 
 func TestOpenAICompatSanitizeID(t *testing.T) {
-	if got := OpenAICompatSanitizeID("DeepSeek API", "DeepSeek API"); got != "openai-deepseek-api" {
+	if got := OpenAICompatSanitizeID("deepseek_prod", "DeepSeek API"); got != "deepseek_prod" {
 		t.Fatalf("id = %q", got)
 	}
 	if got := OpenAICompatSanitizeID("", "我的私有源!!!"); !strings.HasPrefix(got, "openai-") || strings.Contains(got, "!") {
 		t.Fatalf("id = %q", got)
+	}
+	if got := OpenAICompatSanitizeID("DeepSeek API", "DeepSeek API"); got != "deepseekapi" {
+		t.Fatalf("explicit id with spaces should strip invalid chars: %q", got)
 	}
 	if err := OpenAICompatValidateSource(OpenAICompatSource{BaseURL: "ftp://x"}); err == nil {
 		t.Fatal("bad scheme should fail")

@@ -443,11 +443,16 @@ bridges/doubao/ 桥运行时（doubao2api.exe + LICENSE）
 | 轮换 | `GET / PUT /api/routing/rotation` | `mode`: `ordered`（默认）/ `sticky`（不换桥）/ `round_robin`；`maxBridgeFallback`: 最多尝试几个桥（0=不限） |
 | 总闸门 / 单桥闸门 | `GET / PUT /api/routing/gates` | `maxConcurrentGlobal`、`maxConcurrentPerBridge`（`{桥id: N}`）、`onSaturated`: `wait`（最多 `queueTimeoutMs`）/ `fail`（立即 429 + `Retry-After`）；0=不限 |
 | 冷却透出 | `GET /api/cooldowns`、`GET /api/bridges/{id}/cooldowns`、`/v1/chat/completions` 错误头/字段 | 见上一节 |
+| 统一 source 视图与管理 | `GET /api/sources`、`POST /api/sources`、`PATCH/DELETE /api/sources/{id}`、`POST /api/sources/{id}/test` | 本机桥与 OpenAI 协议 API 源放在同一列表，`apiKey` 只写不读（只回 `hasKey`/`keyMask`/`baseurlHost`）；旧 `/api/openai-sources` 保留 |
+| 账号级模型/识图模型设置 | `GET/POST /api/bridges/{id}/accounts/{aid}/settings` | `enabledModelIds`/`imageModelIds`，空=继承桥级/全部；路由按账号级设置挑选账号（activeAccount 优先，不允许则按池内顺序换账号并在本次调用后恢复），无账号允许时跳过该桥 |
 | 单桥生命周期 | `POST /api/bridges/{id}/start \| stop \| login` | 宿主按需启用/重新读取登录态 |
 
 策略支持整体 `PUT / PATCH /api/routing` 部分字段更新，也支持 `PUT /api/routing/{enabled,rotation,gates}` 分段更新；
 未知的桥 id 或不认识的字段一律 400，不静默忽略。闸门满时返回 `429` + `code: "hub_gate_saturated"` +
 `Retry-After`，并带 `X-Hub-Gate-Scope`/`X-Hub-Gate-Bridge` 头。
+`rotation.mode=random` 仅对 auto 路由生效：每次随机打乱候选 source 顺序（允许连续选中同一个），
+`enabledSources` 与 `enabledBridges` 同义；`/v1/models` 保留 `bridge` 并附 `sourceId`/`sourceKind`/
+`sourceLabel`/`vendor`/`raw`，同 raw 模型在多个 source 中不合并，裸模型名歧义时返回 `ambiguous_model` 与候选列表。
 **账号级并发不在 hub 层强制**（`delegatedGates` 如实声明由各桥号池自管），避免给宿主虚假承诺。
 账号 id 可能含 `#`（如 `刑刑星#0`），放进 URL 时请 **encodeURIComponent**（`%23`）。
 `GET /v1/models` 的模型对象里新增 `creditMultiplier`（上游有就带，没有就不出现；0 表示免费）。
