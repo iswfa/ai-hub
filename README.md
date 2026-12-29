@@ -422,6 +422,28 @@ bridges/doubao/ 桥运行时（doubao2api.exe + LICENSE）
 `retry_at_ms`/`cooldown_code`/`cooldown_source`/`cooldown_key` 字段，调用方可据此主动退避。
 冷却来源：`upstream-message`（上游明确给出重置时间）、`retry-after-or-local`（搭子/Loomy 从
 `Retry-After` 解析或本地 60s 兜底）、`local-exponential-backoff`（Trae/豆包本地退避，上游未给恢复时间）。
+
+### 宿主可编排的路由/闸门契约（v1，面向未来新桥）
+
+**hub 不写死任何并发阈值或桥列表**：闸门默认 0（不限），策略落 `<dataDir>/routing-policy.json`，
+未设置时与旧行为完全一致。宿主通过 `GET /api/routing` 一次拿到能力声明、当前策略、桥顺序、
+闸门占用与冷却；`capabilities.bridges` 是运行时发现的开放集合（新增桥自动出现）。
+
+| 能力 | 接口 | 语义 |
+|---|---|---|
+| 能力发现 | `GET /api/routing`、`GET /api/routing/capabilities` | `schemaVersion=1`、`bridges[]`（含 `enabled`/能力标志）、`enforcedGates`/`delegatedGates`、`rotationModes`、`onSaturated`、`endpoints`、`semantics` |
+| 选用哪几个桥 | `GET / PUT /api/routing/enabled` | body `{"enabledBridges":["trae"]}` 或 `{"bridges":[...]}`；`null`/`[]` = 全部。未列出的桥不出现在 `/v1/models`、不参与 auto 路由；显式指定未启用桥报错 |
+| 桥优先级 | `GET / POST /api/order` | 决定尝试顺序，不是排除 |
+| 桥内账号顺序 / 固定号 | `POST /api/bridges/{id}/order`、`POST /api/bridges/{id}/accounts/{aid}/active` | 账号级轮号与冷却由各桥自管 |
+| 轮换 | `GET / PUT /api/routing/rotation` | `mode`: `ordered`（默认）/ `sticky`（不换桥）/ `round_robin`；`maxBridgeFallback`: 最多尝试几个桥（0=不限） |
+| 总闸门 / 单桥闸门 | `GET / PUT /api/routing/gates` | `maxConcurrentGlobal`、`maxConcurrentPerBridge`（`{桥id: N}`）、`onSaturated`: `wait`（最多 `queueTimeoutMs`）/ `fail`（立即 429 + `Retry-After`）；0=不限 |
+| 冷却透出 | `GET /api/cooldowns`、`GET /api/bridges/{id}/cooldowns`、`/v1/chat/completions` 错误头/字段 | 见上一节 |
+| 单桥生命周期 | `POST /api/bridges/{id}/start \| stop \| login` | 宿主按需启用/重新读取登录态 |
+
+策略支持整体 `PUT / PATCH /api/routing` 部分字段更新，也支持 `PUT /api/routing/{enabled,rotation,gates}` 分段更新；
+未知的桥 id 或不认识的字段一律 400，不静默忽略。闸门满时返回 `429` + `code: "hub_gate_saturated"` +
+`Retry-After`，并带 `X-Hub-Gate-Scope`/`X-Hub-Gate-Bridge` 头。
+**账号级并发不在 hub 层强制**（`delegatedGates` 如实声明由各桥号池自管），避免给宿主虚假承诺。
 账号 id 可能含 `#`（如 `刑刑星#0`），放进 URL 时请 **encodeURIComponent**（`%23`）。
 `GET /v1/models` 的模型对象里新增 `creditMultiplier`（上游有就带，没有就不出现；0 表示免费）。
 > 账号导出接口会返回 access/refresh token（与 DSH 插件账号转移文件同格式），属于敏感数据：

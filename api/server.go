@@ -29,6 +29,8 @@ func Server(reg *core.Registry, scan *core.Scan, shutdown func(), dataDir string
 	mux := http.NewServeMux()
 	auto := newAutomation(reg, dataDir)
 	auto.start(context.Background())
+	reg.LoadRoutingPolicy(dataDir)
+	registerRoutingRoutes(mux, reg)
 	registerCooldownRoutes(mux, reg)
 
 	// ---- 管理面（宿主 UI 用）----
@@ -508,6 +510,12 @@ func Server(reg *core.Registry, scan *core.Scan, shutdown func(), dataDir string
 		out, receipt, err := reg.ChatWithMedia(r.Context(), req, requestID)
 		bridge := modelBridgePrefix(req.Model)
 		if err != nil {
+			var ge *core.GateLimitError
+			if errors.As(err, &ge) {
+				writeGateLimitResponse(w, ge)
+				logMediaRequest(requestID, bridge, req.Model, req.Stream, req.MediaPolicy, receipt, "gate", "hub_gate_saturated", ge.Error(), time.Since(startedChat))
+				return
+			}
 			var me *adapters.MediaError
 			if errors.As(err, &me) {
 				status := me.HTTPStatus

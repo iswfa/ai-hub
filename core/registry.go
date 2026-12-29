@@ -25,6 +25,12 @@ type Registry struct {
 	order    []string // 用户排的桥优先级；未列出的按注册顺序排后面
 	// 端口都动态分配：每个桥启动前先找一个空闲端口给它，绝不写死。
 
+	policyMu sync.RWMutex
+	policy   RoutingPolicy
+	sched    *RoutingScheduler
+	rr       uint64
+	dataDir  string
+
 	// 模型目录缓存：/v1/models 与 auto 路由共用，避免每次请求都打上游。
 	modelsMu    sync.Mutex
 	modelsCache map[string]modelCacheEntry
@@ -90,7 +96,115 @@ func (r *Registry) modelsFor(ctx context.Context, a adapters.Adapter) []adapters
 }
 
 func NewRegistry() *Registry {
-	return &Registry{byID: map[string]adapters.Adapter{}}
+	return &Registry{
+		byID:   map[string]adapters.Adapter{},
+		policy: defaultRoutingPolicy(), sched: newRoutingScheduler(),
+	}
+}
+
+// LoadRoutingPolicy 从宿主 data 目录加载已保存的路由策略（若存在）。
+func (r *Registry) LoadRoutingPolicy(dataDir string) {
+	r.policyMu.Lock()
+	r.dataDir = dataDir
+	r.policy = loadRoutingPolicy(dataDir)
+	r.policyMu.Unlock()
+}
+
+// RoutingPolicy 返回当前路由策略的副本。
+func (r *Registry) RoutingPolicy() RoutingPolicy {
+	r.policyMu.RLock()
+	defer r.policyMu.RUnlock()
+	out := r.policy
+	out.EnabledBridges = append([]string(nil), out.EnabledBridges...)
+	if out.Gates.MaxConcurrentPerBridge != nil {
+		m := make(map[string]int, len(out.Gates.MaxConcurrentPerBridge))
+		for k, v := range out.Gates.MaxConcurrentPerBridge {
+			m[k] = v
+		}
+		out.Gates.MaxConcurrentPerBridge = m
+	}
+	return out
+}
+
+// SetRoutingPolicy 校验、规范化、持久化并启用宿主下发的路由策略。
+func (r *Registry) SetRoutingPolicy(pol RoutingPolicy) error {
+	normalizeRoutingPolicy(&pol)
+	r.mu.RLock()
+	known := make(map[string]bool, len(r.byID))
+	for id := range r.byID {
+		known[id] = true
+	}
+	r.mu.RUnlock()
+	if err := validateRoutingPolicy(pol, known, true); err != nil {
+		return err
+	}
+	r.policyMu.Lock()
+	defer r.policyMu.Unlock()
+	if err := saveRoutingPolicy(r.dataDir, pol); err != nil {
+		return err
+	}
+	r.policy = pol
+	return nil
+}
+
+// enabledSet 返回启用白名单（nil 表示不限制）。
+func (r *Registry) enabledSet() map[string]bool {
+	r.policyMu.RLock()
+	defer r.policyMu.RUnlock()
+	if len(r.policy.EnabledBridges) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(r.policy.EnabledBridges))
+	for _, id := range r.policy.EnabledBridges {
+		out[id] = true
+	}
+	return out
+}
+
+// IsBridgeEnabled 判断某桥是否被宿主启用（未设白名单时全部启用）。
+func (r *Registry) IsBridgeEnabled(id string) bool {
+	set := r.enabledSet()
+	return set == nil || set[id]
+}
+
+// SchedulerStats 返回闸门占用快照。
+func (r *Registry) SchedulerStats() map[string]any {
+	r.policyMu.RLock()
+	sched := r.sched
+	r.policyMu.RUnlock()
+	return sched.Stats()
+}
+
+// AcquireGlobalGate 获取全局请求槽位；满时按策略等待或返回 GateLimitError。
+func (r *Registry) AcquireGlobalGate() (func(), error) {
+	r.policyMu.RLock()
+	gates, sched := r.policy.Gates, r.sched
+	r.policyMu.RUnlock()
+	release, retryMs := sched.Acquire("__global__", RoutingGates{
+		MaxConcurrentGlobal: gates.MaxConcurrentGlobal,
+		OnSaturated:         gates.OnSaturated,
+		QueueTimeoutMs:      gates.QueueTimeoutMs,
+	})
+	if release == nil {
+		return nil, &GateLimitError{Scope: "global", RetryAfterMs: retryMs}
+	}
+	return release, nil
+}
+
+// AcquireBridgeGate 获取单桥请求槽位；满时按策略等待或返回 GateLimitError。
+func (r *Registry) AcquireBridgeGate(bridge string) (func(), error) {
+	r.policyMu.RLock()
+	gates, sched := r.policy.Gates, r.sched
+	r.policyMu.RUnlock()
+	release, retryMs := sched.Acquire(bridge, RoutingGates{
+		MaxConcurrentPerBridge: gates.MaxConcurrentPerBridge,
+		OnSaturated:            gates.OnSaturated,
+		QueueTimeoutMs:         gates.QueueTimeoutMs,
+	})
+	if release == nil {
+		return nil, &GateLimitError{Scope: "bridge", Bridge: bridge, RetryAfterMs: retryMs}
+	}
+	return release, nil
 }
 
 // SetOrder 设置桥的优先级顺序（前台排序的落点）；未在 ids 里的桥按原注册顺序排后面。
@@ -107,12 +221,35 @@ func (r *Registry) Order() []string {
 	return append([]string(nil), r.order...)
 }
 
-// ordered 按用户顺序返回适配器（未列出的按注册顺序补后面）。
+// ordered 按用户顺序 + 启用白名单返回适配器；round_robin 模式下每轮从下一个桥开始。
 func (r *Registry) ordered() []adapters.Adapter {
 	r.mu.RLock()
 	all := append([]adapters.Adapter(nil), r.adapters...)
 	order := append([]string(nil), r.order...)
 	r.mu.RUnlock()
+	r.policyMu.RLock()
+	var enabled map[string]bool
+	mode := r.policy.Rotation.Mode
+	if len(r.policy.EnabledBridges) > 0 {
+		enabled = map[string]bool{}
+		for _, id := range r.policy.EnabledBridges {
+			enabled[id] = true
+		}
+	}
+	cursor := r.rr
+	if mode == "round_robin" {
+		r.rr++
+	}
+	r.policyMu.RUnlock()
+	if enabled != nil {
+		filtered := make([]adapters.Adapter, 0, len(all))
+		for _, a := range all {
+			if enabled[a.Info().ID] {
+				filtered = append(filtered, a)
+			}
+		}
+		all = filtered
+	}
 	if len(order) == 0 {
 		return all
 	}
@@ -128,6 +265,10 @@ func (r *Registry) ordered() []adapters.Adapter {
 		if !seen[a.Info().ID] {
 			out = append(out, a)
 		}
+	}
+	if mode == "round_robin" && len(out) > 1 {
+		start := int(cursor % uint64(len(out)))
+		out = append(out[start:], out[:start]...)
 	}
 	return out
 }
@@ -155,14 +296,17 @@ func (r *Registry) Bridges() []map[string]any {
 		_, hasDraw := a.(adapters.DrawProvider)
 		_, hasPoints := a.(adapters.AccountPointsProvider)
 		_, hasSwitch := a.(adapters.ActiveAccountSetter)
+		_, hasCooldown := a.(adapters.CooldownProvider)
 		out = append(out, map[string]any{
 			"id": info.ID, "label": info.Label, "hint": info.Hint,
 			"running": st.Running, "loggedIn": st.LoggedIn, "port": st.Port,
 			"accounts": st.Accounts, "quota": st.Quota, "message": st.Message,
+			"enabled":       r.IsBridgeEnabled(info.ID),
 			"supportsQuota": hasQuota, "supportsCheckin": hasCheckin,
 			"supportsAccountQuota": hasAccountQuota, "supportsAccountCheckin": hasAccountCheckin,
 			"supportsDraw":   hasDraw,
 			"supportsPoints": hasPoints, "supportsAccountSwitch": hasSwitch,
+			"supportsCooldown": hasCooldown,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i]["id"].(string) < out[j]["id"].(string) })
@@ -285,6 +429,16 @@ func (r *Registry) Models(ctx context.Context) []map[string]any {
 	r.mu.RLock()
 	list := append([]adapters.Adapter(nil), r.adapters...)
 	r.mu.RUnlock()
+	enabled := r.enabledSet()
+	if enabled != nil {
+		filtered := make([]adapters.Adapter, 0, len(list))
+		for _, a := range list {
+			if enabled[a.Info().ID] {
+				filtered = append(filtered, a)
+			}
+		}
+		list = filtered
+	}
 	labels := map[string]string{}
 	for _, a := range list {
 		inf := a.Info()
@@ -383,6 +537,14 @@ func (r *Registry) Chat(ctx context.Context, req adapters.ChatRequest) ([]byte, 
 // 返回统一 media 回执（收到的、送达的、文本兜底的、被丢弃的、错误）。
 func (r *Registry) ChatWithMedia(ctx context.Context, req adapters.ChatRequest, requestID string) ([]byte, adapters.MediaReceipt, error) {
 	receipt := adapters.NewMediaReceipt(requestID)
+	releaseGlobal, gerr := r.AcquireGlobalGate()
+	if gerr != nil {
+		return nil, receipt, gerr
+	}
+	defer releaseGlobal()
+	r.policyMu.RLock()
+	rotation := r.policy.Rotation
+	r.policyMu.RUnlock()
 	bridgeID, raw := splitModel(req.Model)
 	list := r.ordered()
 
@@ -398,6 +560,9 @@ func (r *Registry) ChatWithMedia(ctx context.Context, req adapters.ChatRequest, 
 
 	// 指定桥：只走它（不跨桥）；auto/空 解析为该桥的真实模型
 	if bridgeID != "" {
+		if !r.IsBridgeEnabled(bridgeID) {
+			return nil, receipt, fmt.Errorf("桥 %s 未被宿主启用", bridgeID)
+		}
 		for _, a := range list {
 			if a.Info().ID == bridgeID {
 				if !a.State().LoggedIn {
@@ -412,6 +577,11 @@ func (r *Registry) ChatWithMedia(ctx context.Context, req adapters.ChatRequest, 
 						model = "auto"
 					}
 				}
+				releaseBridge, berr := r.AcquireBridgeGate(bridgeID)
+				if berr != nil {
+					return nil, receipt, berr
+				}
+				defer releaseBridge()
 				return r.chatOne(ctx, a, model, req, requestID)
 			}
 		}
@@ -427,6 +597,9 @@ func (r *Registry) ChatWithMedia(ctx context.Context, req adapters.ChatRequest, 
 	lastReceipt := receipt
 	tried := 0
 	for _, a := range list {
+		if rotation.MaxBridgeFallback > 0 && tried >= rotation.MaxBridgeFallback {
+			break
+		}
 		if !a.State().LoggedIn {
 			continue
 		}
@@ -453,7 +626,12 @@ func (r *Registry) ChatWithMedia(ctx context.Context, req adapters.ChatRequest, 
 			}
 		}
 		tried++
+		releaseBridge, berr := r.AcquireBridgeGate(a.Info().ID)
+		if berr != nil {
+			return nil, receipt, berr
+		}
 		out, rc, err := r.chatOne(ctx, a, model, req, requestID)
+		releaseBridge()
 		if err == nil {
 			return out, rc, nil
 		}
@@ -463,6 +641,9 @@ func (r *Registry) ChatWithMedia(ctx context.Context, req adapters.ChatRequest, 
 		var me *adapters.MediaError
 		if errors.As(err, &me) {
 			return nil, rc, err
+		}
+		if rotation.Mode == "sticky" {
+			break
 		}
 	}
 	if lastErr != nil {
