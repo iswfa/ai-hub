@@ -142,7 +142,7 @@ func registerSourceRoutes(mux *http.ServeMux, reg *core.Registry, mgr *openaiSou
 			writeJSON(w, 500, map[string]any{"ok": false, "error": "保存 source 失败：" + err.Error()})
 			return
 		}
-		reg.RegisterOrReplace(adapters.NewOpenAICompat(s))
+		reg.RegisterOrReplace(mgr.adapter(s))
 		syncEnabledSources(reg, list)
 		writeJSON(w, 200, map[string]any{"ok": true, "source": openaiSourcePublic(s)})
 	})
@@ -229,7 +229,7 @@ func registerSourceRoutes(mux *http.ServeMux, reg *core.Registry, mgr *openaiSou
 			writeJSON(w, 500, map[string]any{"ok": false, "error": "保存 source 失败：" + err.Error()})
 			return
 		}
-		reg.RegisterOrReplace(adapters.NewOpenAICompat(cur))
+		reg.RegisterOrReplace(mgr.adapter(cur))
 		syncEnabledSources(reg, list)
 		writeJSON(w, 200, map[string]any{"ok": true, "source": openaiSourcePublic(cur)})
 	})
@@ -267,7 +267,7 @@ func registerSourceRoutes(mux *http.ServeMux, reg *core.Registry, mgr *openaiSou
 			writeJSON(w, 404, map[string]any{"ok": false, "error": "没有这个 source"})
 			return
 		}
-		o := adapters.NewOpenAICompat(s)
+		o := mgr.adapter(s)
 		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 		defer cancel()
 		ms, err := o.Models(ctx)
@@ -356,7 +356,7 @@ func registerSourceRoutes(mux *http.ServeMux, reg *core.Registry, mgr *openaiSou
 			list[idx] = cur
 			_ = mgr.write(list)
 		}
-		o := adapters.NewOpenAICompat(cur)
+		o := mgr.adapter(cur)
 		reg.RegisterOrReplace(o)
 		models, merr := o.Models(ctx)
 		if merr != nil {

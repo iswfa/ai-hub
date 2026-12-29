@@ -900,7 +900,7 @@ func (r *Registry) ListAccounts(id string) []map[string]any {
 	if l, ok := a.(adapters.AccountLister); ok {
 		return l.ListAccounts()
 	}
-	return nil
+	return []map[string]any{}
 }
 
 // AccountCooldowns 返回某桥当前所有冷却条目（账号或账号+模型粒度），供宿主/调用方退避。

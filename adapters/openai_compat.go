@@ -136,6 +136,8 @@ type OpenAICompat struct {
 	modelsAt    time.Time
 	modelMeta   map[string]OpenAICompatModelMeta // 上游 /models 真实声明
 	tokenFields map[string]string                // key = baseUrl|model -> "max_tokens" | "max_completion_tokens"
+	// OnSettingsChange 由宿主配置管理器注入，使 /api/bridges/{id}/settings 的修改持久化到 openai-sources.json
+	OnSettingsChange func(OpenAICompatSource) error
 }
 
 func NewOpenAICompat(src OpenAICompatSource) *OpenAICompat {
@@ -160,25 +162,19 @@ func (o *OpenAICompat) State() State {
 	o.mu.RLock()
 	defer o.mu.RUnlock()
 	return State{
-		Running: true, LoggedIn: true, Accounts: 1,
+		Running: true, LoggedIn: true, Accounts: 0, // openai_compat 没有账号池
 		Message: "已就绪 · " + o.src.BaseURL,
 	}
 }
 
-func (o *OpenAICompat) ListAccounts() []map[string]any {
-	o.mu.RLock()
-	defer o.mu.RUnlock()
-	label := o.src.Label
-	if label == "" {
-		label = o.src.ID
-	}
-	return []map[string]any{{
-		"id": o.src.ID + "-0", "name": label, "region": "api", "enabled": true, "active": true,
-	}}
-}
-
 func (o *OpenAICompat) AutoCapture(ctx context.Context) (bool, string) {
 	return true, "OpenAI 协议 API 源已就绪"
+}
+
+// ListAccounts 返回空列表：openai_compat 是单个 API 端点，没有账号池，
+// 这样宿主统一调用 /api/bridges/{id}/accounts 与 /accounts/quotas 时得到干净的 [] 而不是假账号。
+func (o *OpenAICompat) ListAccounts() []map[string]any {
+	return []map[string]any{}
 }
 
 // SourceMeta 给 /api/sources 统一列表用；永不返回明文 apiKey。
@@ -212,6 +208,129 @@ func (o *OpenAICompat) SourceVendor() string {
 
 // SourceKind 供 /v1/models 与 /api/sources 识别来源类别（不靠 id 前缀猜测）。
 func (o *OpenAICompat) SourceKind() string { return "openai_compat" }
+
+// Settings / UpdateSettings：让 OpenAI 源与本机桥共用 /api/bridges/{id}/settings；永不回显 apiKey。
+func (o *OpenAICompat) Settings() map[string]any {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	s := o.src
+	return map[string]any{
+		"kind": "openai_compat", "id": s.ID, "label": s.Label, "vendor": s.Vendor,
+		"baseUrl": s.BaseURL, "models": s.Models, "defaultModel": s.DefaultModel,
+		"enabled": s.IsEnabled(), "supportsImages": s.SupportsImages,
+		"imageModels": s.ImageModels, "capabilities": s.Capabilities,
+		"hasApiKey": s.APIKey != "", "hasKey": s.APIKey != "",
+	}
+}
+
+func (o *OpenAICompat) UpdateSettings(patch map[string]any) error {
+	o.mu.Lock()
+	cur := o.src
+	if v, ok := patch["label"].(string); ok && strings.TrimSpace(v) != "" {
+		cur.Label = strings.TrimSpace(v)
+	}
+	if v, ok := patch["vendor"].(string); ok && strings.TrimSpace(v) != "" {
+		cur.Vendor = strings.TrimSpace(v)
+	}
+	if v, ok := patch["baseUrl"].(string); ok && strings.TrimSpace(v) != "" {
+		u, err := url.Parse(strings.TrimSpace(v))
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			o.mu.Unlock()
+			return fmt.Errorf("baseUrl 必须是 http(s) 地址")
+		}
+		cur.BaseURL = strings.TrimRight(strings.TrimSpace(v), "/")
+	}
+	if v, ok := patch["apiKey"].(string); ok && strings.TrimSpace(v) != "" {
+		cur.APIKey = strings.TrimSpace(v)
+	}
+	if v, ok := patch["enabled"].(bool); ok {
+		cur.Enabled = &v
+	}
+	if v, ok := patch["supportsImages"].(bool); ok {
+		cur.SupportsImages = v
+	}
+	if v, ok := patch["defaultModel"].(string); ok && strings.TrimSpace(v) != "" {
+		cur.DefaultModel = strings.TrimSpace(v)
+	}
+	if stringsToSlice(patch["models"]) != nil {
+		cur.Models = stringsToSlice(patch["models"])
+	}
+	if v, ok := patch["imageModels"].([]any); ok {
+		cur.ImageModels = anyToStrings(v)
+	}
+	if v, has := patch["capabilities"]; has {
+		if v == nil {
+			cur.Capabilities = nil
+		} else if m, ok := v.(map[string]any); ok {
+			b, _ := json.Marshal(m)
+			var cap OpenAICompatCapabilities
+			if json.Unmarshal(b, &cap) == nil {
+				cur.Capabilities = &cap
+			}
+		}
+	}
+	if err := OpenAICompatValidateSource(cur); err != nil {
+		o.mu.Unlock()
+		return err
+	}
+	saver := o.OnSettingsChange
+	o.mu.Unlock()
+	if saver != nil {
+		if err := saver(cur); err != nil {
+			return err
+		}
+	}
+	o.mu.Lock()
+	o.src = cur
+	o.models, o.modelsAt = nil, time.Time{}
+	o.mu.Unlock()
+	return nil
+}
+
+func anyToStrings(v []any) []string {
+	out := []string{}
+	for _, x := range v {
+		if s, ok := x.(string); ok && strings.TrimSpace(s) != "" {
+			out = append(out, strings.TrimSpace(s))
+		}
+	}
+	return out
+}
+
+func stringsToSlice(v any) []string {
+	switch t := v.(type) {
+	case []string:
+		return t
+	case []any:
+		return anyToStrings(t)
+	}
+	return nil
+}
+
+// Stats 让 /api/bridges/{id}/stats 对 OpenAI 源也返回真实信息。
+func (o *OpenAICompat) Stats() map[string]any {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	host := ""
+	if u, err := url.Parse(o.src.BaseURL); err == nil {
+		host = u.Host
+	}
+	return map[string]any{
+		"kind": "openai_compat", "baseUrlHost": host,
+		"models": len(o.models), "hasApiKey": o.src.APIKey != "",
+		"cooldown": len(o.cool) > 0,
+	}
+}
+
+// Quota：OpenAI 协议源没有统一额度查询接口，如实声明不支持（不编造余额）。
+func (o *OpenAICompat) Quota(ctx context.Context) (map[string]any, error) {
+	return map[string]any{"supported": false, "message": "OpenAI 协议 API 源没有统一额度查询接口"}, nil
+}
+
+// QuotaAccount：openai_compat 无账号池。
+func (o *OpenAICompat) QuotaAccount(ctx context.Context, accountID string) (map[string]any, error) {
+	return nil, fmt.Errorf("OpenAI 协议 API 源没有账号池")
+}
 
 func (o *OpenAICompat) Login(ctx context.Context) (map[string]any, error) {
 	return map[string]any{"mode": "config", "message": "OpenAI 协议源由宿主通过 /api/openai-sources 配置"}, nil

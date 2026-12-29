@@ -85,6 +85,7 @@ func openaiSourcePublic(s adapters.OpenAICompatSource) map[string]any {
 		"id": s.ID, "label": s.Label, "baseUrl": s.BaseURL,
 		"models": s.Models, "supportsImages": s.SupportsImages,
 		"imageModels": s.ImageModels, "hasApiKey": s.APIKey != "", "hasKey": s.APIKey != "",
+		"enabled": s.IsEnabled(),
 	}
 	if s.Capabilities != nil {
 		out["capabilities"] = s.Capabilities
@@ -103,8 +104,24 @@ func (m *openaiSourceManager) loadAndRegister() {
 		if err := adapters.OpenAICompatValidateSource(s); err != nil {
 			continue
 		}
-		m.reg.RegisterOrReplace(adapters.NewOpenAICompat(s))
+		m.reg.RegisterOrReplace(m.adapter(s))
 	}
+}
+
+// adapter 构造适配器并注入设置持久化钩子，保证 /api/bridges/{id}/settings 与 /api/sources 同源。
+func (m *openaiSourceManager) adapter(s adapters.OpenAICompatSource) *adapters.OpenAICompat {
+	o := adapters.NewOpenAICompat(s)
+	o.OnSettingsChange = func(updated adapters.OpenAICompatSource) error {
+		list := m.read()
+		for i, x := range list {
+			if x.ID == updated.ID {
+				list[i] = updated
+				return m.write(list)
+			}
+		}
+		return fmt.Errorf("source %s 不存在", updated.ID)
+	}
+	return o
 }
 
 func registerOpenAISourceRoutes(mux *http.ServeMux, reg *core.Registry, dataDir string) *openaiSourceManager {
@@ -153,7 +170,7 @@ func registerOpenAISourceRoutes(mux *http.ServeMux, reg *core.Registry, dataDir 
 			writeJSON(w, 500, map[string]any{"ok": false, "error": "保存 API 源失败：" + err.Error()})
 			return
 		}
-		reg.RegisterOrReplace(adapters.NewOpenAICompat(s))
+		reg.RegisterOrReplace(mgr.adapter(s))
 		_ = replaced
 		writeJSON(w, 200, map[string]any{"ok": true, "source": openaiSourcePublic(s), "bridges": reg.Bridges()})
 	})
