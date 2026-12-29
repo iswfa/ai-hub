@@ -18,7 +18,13 @@
 **自托管边界**：只读取本机已登录的客户端凭据、直连官方接口，不绕过鉴权、不回传凭据、不提供任何共享池。
 使用者需自行遵守各上游服务的用户协议；作者不对账号状态或服务条款后果承担责任。
 
-## 最近更新（2026-12-30）
+本地 AI 桥组件：把用户**自己的** AI 账号（豆包 / 讯飞 Loomy / 百度搭子 / WorkBuddy …）的额度，
+统一成一个 OpenAI 兼容接口。数据全在本机，不经过任何服务器。
+
+**它不是成品软件**：不带安装包、不带业务 UI。它是个组件——任何宿主（WaLingo、Go+WebView2 应用）
+拉起它，自己画界面，调它的 HTTP 接口即可。
+
+## 最近更新（2026-12-29）
 
 - **媒体输入统一接口（宿主接入标准，`E:\walingo\docs\Hub媒体接口统一要求.md` 的 hub 侧实现）**：
   宿主仍用 OpenAI 多模态 messages（`image_url` / `file`，可出现在任意消息），hub 统一收集、校验、
@@ -68,10 +74,15 @@
     冷却透出与 `/v1/models`；模型 id 为 `openai-<slug>/<模型>`。配置文件
     `<dataDir>/openai-sources.json`（0600，含 apiKey），**所有接口都不回传 apiKey**，只给 `hasApiKey`；
     上游 429 的 `Retry-After` 会转成该桥的冷却并按统一错误头/字段透出。
+  - **通用 OpenAI 源能力发现**（`adapters/openai_compat_meta.go`）：`GET {base}/models` 兼容 `data` 数组与
+    `models` 映射两种格式，解析常见字段别名（窗口 `contextWindow`/`context_window`/`context_length`/
+    `max_input_tokens`/`max_model_len`/`limit.context`、输出上限、名称、模态与 `supports_vision` 等）。
+    上游没给的窗口就是 0（面板显示「未知」，不猜、不硬编码档位）；上游未声明模态时仅按公开模型家族
+    识图表给 `image`（不猜窗口），上游一旦声明一律以上游为准。`/v1/models` 透出 `capabilitySource`
+    = `upstream` / `catalog` / `manual` / `unknown`；新增 `POST /api/sources/discover`（按 BaseURL+Key
+    拉取真实清单，不落盘、不回显 Key）与 `POST /api/sources/{id}/models`（刷新已保存源的真实清单）。
 - 媒体接口实现文件：`adapters/media.go`（能力/回执/错误类型）、`adapters/media_caps.go`（各桥能力）、
   `core/media.go`（收集/裁剪/文本兜底）、`core/media_errors.go`、`api/media.go`（错误/回执/日志）。
-## 最近更新（2026-12-29）
-
 - **WorkBuddy 自定义安装路径自动发现**（`adapters/workbuddy_findexe.go` +
   `adapters/workbuddy_discover_windows.go`）：原来只查 `LOCALAPPDATA`/`ProgramFiles(x86)` 下的
   标准根目录，装在 `C:\wk\WorkBuddy` 这类自定义位置时找不到 exe。现在 `wbFindExe` 按以下顺序发现：
