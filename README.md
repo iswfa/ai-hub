@@ -24,6 +24,12 @@
 **它不是成品软件**：不带安装包、不带业务 UI。它是个组件——任何宿主（WaLingo、Go+WebView2 应用）
 拉起它，自己画界面，调它的 HTTP 接口即可。
 
+## 最近更新（2026-12-30 · 第二批）
+
+- **通用 OpenAI 源能力发现**：`GET {base}/models` 兼容 `data` 数组与 `models` 映射两种格式，解析窗口/输出上限/名称/模态等常见字段别名；上游未给的窗口为 0（显示「未知」，不猜、不硬编码档位）；`/v1/models` 透出 `capabilitySource` = `upstream` / `catalog` / `manual` / `unknown`。新增 `POST /api/sources/discover`（按 BaseURL+Key 拉取真实清单，不落盘、不回显 Key）与 `POST /api/sources/{id}/models`（刷新已保存源的真实清单）。
+- **OpenAI 源与桥接口对齐**：无假账号池、统一 `settings`/`stats`/`quota`、透传 `contextBudget` 与 `enabled`；审计补漏——本机桥 `capabilitySource`、source id 防撞本机桥、`enabledSources` 别名子路由。
+- **OpenAI 源推理档位**：`effort.supported_levels` 解析并透出 `reasoningLevels` / `reasoning`；`defaultThinkingEfforts` 配置/透传/默认应用（与 WorkBuddy 一致，调用方未传时用默认档）。
+
 ## 最近更新（2026-12-29）
 
 - **媒体输入统一接口（宿主接入标准，`E:\walingo\docs\Hub媒体接口统一要求.md` 的 hub 侧实现）**：
