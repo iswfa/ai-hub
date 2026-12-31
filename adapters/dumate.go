@@ -875,7 +875,8 @@ func (d *Dumate) AutoCapture(ctx context.Context) (bool, string) {
 // dumateWebHosts 是网页接口的两条生产入口。
 // 实测（dumate2api issue #19/#26）：www.dumate.cn 对签到等动作固定 403、
 // 对 quota_overview 返回空 200；同一 Cookie 换 dumate.baidu.com 全部正常。
-var dumateWebHosts = []string{"https://www.dumate.cn", "https://dumate.baidu.com"}
+// 与 DSH dumate-pro 的 pointsHosts 顺序一致：dumate.baidu.com 优先（旧域 www.dumate.cn 对积分流水只回空 200）。
+var dumateWebHosts = []string{"https://dumate.baidu.com", "https://www.dumate.cn"}
 
 // dumateWebReq 打网页接口：Cookie + X-Dumate-Client-Type，遇「裸 403 / GET 空 200」换域重试。
 func (d *Dumate) dumateWebReq(ctx context.Context, method, path string) (map[string]any, error) {
@@ -1343,7 +1344,61 @@ func dumatePointsRows(raw map[string]any, usage bool) []map[string]any {
 	return out
 }
 
-// PointsAccount 近 30 天积分流水（默认）；from/to 为 YYYY-MM-DD。
+// dumatePointsMaxPages 单次查询自动翻页上限（100 条/页 × 60 页 = 6000 条，覆盖高频调用账号近 30 天）。
+const dumatePointsMaxPages = 60
+
+// dumatePointsFetch 拉 records/charge 或 records/usage；page<=0 时自动翻页覆盖完整 [start,end] 窗口。
+// 上游按时间倒序返回且不给 total，只取第 1 页会导致「只能看到最近一两天的流水」。
+func (d *Dumate) dumatePointsFetch(ctx context.Context, cookie, startAt, endAt, kind string, usage bool, page, limit int) ([]map[string]any, int, bool) {
+	auto := page <= 0
+	if auto {
+		page, limit = 1, 100
+	}
+	var all []map[string]any
+	seen := map[string]bool{}
+	pages, complete := 0, true
+	for p := page; ; p++ {
+		query := fmt.Sprintf("startAt=%s&endAt=%s&page=%d&limit=%d", startAt, endAt, p, limit)
+		m, err := d.dumateWebReqCookie(ctx, http.MethodGet, "/api/dumate/points/records/"+kind+"?"+query, cookie)
+		if err != nil {
+			if pages == 0 {
+				return nil, 0, false
+			}
+			complete = false
+			break
+		}
+		rows := dumatePointsRows(m, usage)
+		if rows == nil {
+			if pages == 0 {
+				return nil, 0, false
+			}
+			complete = false
+			break
+		}
+		pages++
+		for _, row := range rows {
+			t, _ := row["time"].(string)
+			amt, _ := row["amount"].(float64)
+			desc, _ := row["description"].(string)
+			k := t + "\x00" + fmt.Sprintf("%v", amt) + "\x00" + desc
+			if !seen[k] {
+				seen[k] = true
+				all = append(all, row)
+			}
+		}
+		if !auto || len(rows) < limit {
+			break
+		}
+		if p-page+1 >= dumatePointsMaxPages {
+			complete = false
+			break
+		}
+	}
+	return all, pages, complete
+}
+
+// PointsAccount 近 30 天积分流水（默认，自动翻页覆盖整个区间）；from/to 为 YYYY-MM-DD。
+// 显式传 page 时只取单页（page/limit 原样透传上游）。
 func (d *Dumate) PointsAccount(ctx context.Context, accountID string, q PointsQuery) (map[string]any, error) {
 	a, ok := d.accountByID(accountID)
 	if !ok {
@@ -1358,19 +1413,18 @@ func (d *Dumate) PointsAccount(ctx context.Context, accountID string, q PointsQu
 	if t, ok := dumateDayBoundary(q.To, true); ok {
 		end = t
 	}
+	startAt, endAt := strconv.FormatInt(start.Unix(), 10), strconv.FormatInt(end.Unix(), 10)
 	page := q.Page
-	if page < 1 {
-		page = 1
+	if page > 0 && q.Limit <= 0 {
+		q.Limit = 20
 	}
-	limit := q.Limit
-	if limit <= 0 {
-		limit = 20
+	if q.Limit > 100 {
+		q.Limit = 100
 	}
-	if limit > 100 {
-		limit = 100
-	}
-	query := fmt.Sprintf("startAt=%d&endAt=%d&page=%d&limit=%d", start.Unix(), end.Unix(), page, limit)
-	var summary, charge, usage map[string]any
+	var summary map[string]any
+	var charges, usages []map[string]any
+	chargePages, usagePages := 0, 0
+	chargeComplete, usageComplete := false, false
 	var wg sync.WaitGroup
 	wg.Add(3)
 	go func() {
@@ -1381,21 +1435,22 @@ func (d *Dumate) PointsAccount(ctx context.Context, accountID string, q PointsQu
 	}()
 	go func() {
 		defer wg.Done()
-		if m, err := d.dumateWebReqCookie(ctx, http.MethodGet, "/api/dumate/points/records/charge?"+query, a.cookie); err == nil {
-			charge = m
-		}
+		charges, chargePages, chargeComplete = d.dumatePointsFetch(ctx, a.cookie, startAt, endAt, "charge", false, page, q.Limit)
 	}()
 	go func() {
 		defer wg.Done()
-		if m, err := d.dumateWebReqCookie(ctx, http.MethodGet, "/api/dumate/points/records/usage?"+query, a.cookie); err == nil {
-			usage = m
-		}
+		usages, usagePages, usageComplete = d.dumatePointsFetch(ctx, a.cookie, startAt, endAt, "usage", true, page, q.Limit)
 	}()
 	wg.Wait()
-	if summary == nil && charge == nil && usage == nil {
+	if summary == nil && charges == nil && usages == nil {
 		return nil, fmt.Errorf("积分接口请求失败")
 	}
-	out := map[string]any{"account": accountID, "name": a.name, "balance": nil, "expiring": nil, "records": nil, "total": nil}
+	out := map[string]any{
+		"account": accountID, "name": a.name,
+		"balance": nil, "expiring": nil, "records": nil, "total": nil,
+		"pages":    chargePages + usagePages,
+		"complete": chargeComplete && usageComplete,
+	}
 	if summary != nil {
 		if total, ok1 := dumateNum(summary["totalPoints"]); ok1 {
 			if used, ok2 := dumateNum(summary["usedPoints"]); ok2 {
@@ -1406,8 +1461,6 @@ func (d *Dumate) PointsAccount(ctx context.Context, accountID string, q PointsQu
 			out["expiring"] = exp
 		}
 	}
-	charges := dumatePointsRows(charge, false)
-	usages := dumatePointsRows(usage, true)
 	if charges != nil && usages != nil {
 		records := append(append([]map[string]any{}, charges...), usages...)
 		sort.SliceStable(records, func(i, j int) bool {
@@ -1416,15 +1469,7 @@ func (d *Dumate) PointsAccount(ctx context.Context, accountID string, q PointsQu
 			return ti > tj
 		})
 		out["records"] = records
-	}
-	if charge != nil {
-		if n, ok := dumateNum(charge["total"]); ok {
-			out["total"] = n
-		}
-	} else if usage != nil {
-		if n, ok := dumateNum(usage["total"]); ok {
-			out["total"] = n
-		}
+		out["total"] = len(records)
 	}
 	return out, nil
 }

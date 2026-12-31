@@ -20,11 +20,22 @@ func TestUnifiedSourcesAPI(t *testing.T) {
 	reg.Register(&apiFakeAdapter{})
 	srv := httptest.NewServer(Server(reg, core.NewScan(reg), nil, dir))
 	defer srv.Close()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/models") {
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"id": "gpt-4o"}}})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": "c1", "choices": []map[string]any{{"message": map[string]any{"content": "pong"}}}})
+	}))
+	defer upstream.Close()
+	base := func(path string) string {
+		return strings.ReplaceAll(path, "https://api.openai.com/v1", upstream.URL+"/v1")
+	}
 
 	// 创建两个同厂商同模型、不同 key 的 OpenAI 源
 	for _, body := range []string{
-		`{"id":"openai_prod","kind":"openai_compat","label":"OpenAI 生产","vendor":"OpenAI","baseurl":"https://api.openai.com/v1","apikey":"sk-prod-secret-1234","models":["gpt-4o"],"defaultModel":"gpt-4o","capabilities":{"inputModalities":["text"]}}`,
-		`{"id":"openai_backup","kind":"openai_compat","label":"OpenAI 备用","vendor":"OpenAI","baseurl":"https://backup.openai.com/v1","apikey":"sk-backup-secret-5678","models":["gpt-4o"],"capabilities":{"inputModalities":["text"]}}`,
+		base(`{"id":"openai_prod","kind":"openai_compat","label":"OpenAI 生产","vendor":"OpenAI","baseurl":"https://api.openai.com/v1","apikey":"sk-prod-secret-1234","models":["gpt-4o"],"defaultModel":"gpt-4o","capabilities":{"inputModalities":["text"]}}`),
+		base(`{"id":"openai_backup","kind":"openai_compat","label":"OpenAI 备用","vendor":"OpenAI","baseurl":"https://api.openai.com/v1","apikey":"sk-backup-secret-5678","models":["gpt-4o"],"capabilities":{"inputModalities":["text"]}}`),
 	} {
 		resp, err := http.Post(srv.URL+"/api/sources", "application/json", bytes.NewBufferString(body))
 		if err != nil {
